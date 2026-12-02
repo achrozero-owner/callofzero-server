@@ -1,10 +1,46 @@
 const http = require("http");
+const fs = require("fs");
+const path = require("path");
 const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 8080;
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
+const SOCIAL_FILE = path.join(DATA_DIR, "social.json");
+const INVITE_COOLDOWN = 3000;
+
 const players = new Map();
 const rooms = new Map();
 const pending = new Map();
+const known = new Map();
+const friends = new Map();
+const friendReqs = new Map();
+
+function loadSocial() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(SOCIAL_FILE, "utf8"));
+    (raw.known || []).forEach((n) => known.set(n.toLowerCase(), n));
+    Object.keys(raw.friends || {}).forEach((k) => friends.set(k, new Set(raw.friends[k])));
+    Object.keys(raw.reqs || {}).forEach((k) => friendReqs.set(k, new Set(raw.reqs[k])));
+  } catch (e) {}
+}
+
+let saveTimer = null;
+function saveSocial() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const out = { known: Array.from(known.values()), friends: {}, reqs: {} };
+      friends.forEach((v, k) => { out.friends[k] = Array.from(v); });
+      friendReqs.forEach((v, k) => { out.reqs[k] = Array.from(v); });
+      fs.writeFileSync(SOCIAL_FILE, JSON.stringify(out));
+    } catch (e) {
+      console.log("save failed", e.message);
+    }
+  }, 1500);
+}
+loadSocial();
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
@@ -22,21 +58,15 @@ function sendTo(name, obj) {
   if (p) send(p.ws, obj);
 }
 
-function statsOf(name) {
-  const p = players.get(name);
-  return p ? { name: p.name, k: p.k, d: p.d, w: p.w } : null;
-}
-
-const friends = new Map();
-const friendReqs = new Map();
-
-function friendSet(name) {
-  if (!friends.has(name)) friends.set(name, new Set());
-  return friends.get(name);
+function fset(map, name) {
+  if (!map.has(name)) map.set(name, new Set());
+  return map.get(name);
 }
 
 function friendList(name) {
-  return Array.from(friendSet(name)).map((n) => ({ name: n, online: players.has(n) }));
+  const list = Array.from(fset(friends, name)).map((n) => ({ name: n, online: players.has(n) }));
+  list.sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.name.localeCompare(b.name));
+  return list;
 }
 
 function pushFriends(name) {
@@ -45,20 +75,11 @@ function pushFriends(name) {
 }
 
 function notifyFriends(name) {
-  friendSet(name).forEach((f) => pushFriends(f));
+  fset(friends, name).forEach((f) => pushFriends(f));
 }
 
 function roomState(r) {
-  const h = players.get(r.host);
-  const g = r.guest ? players.get(r.guest) : null;
-  return {
-    t: "room",
-    host: r.host,
-    guest: r.guest || "",
-    guestReady: r.guestReady,
-    hk: h ? h.k : 0, hd: h ? h.d : 0, hw: h ? h.w : 0,
-    gk: g ? g.k : 0, gd: g ? g.d : 0, gw: g ? g.w : 0
-  };
+  return { t: "room", host: r.host, guest: r.guest || "", guestReady: r.guestReady };
 }
 
 function broadcastRoom(r) {
@@ -110,26 +131,29 @@ wss.on("connection", (ws) => {
     }
 
     if (m.t === "login") {
-      const name = String(m.name || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 16);
+      let name = String(m.name || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 16);
       if (name.length < 3) {
         send(ws, { t: "error", msg: "Bad username" });
         return;
+      }
+      const lower = name.toLowerCase();
+      if (known.has(lower)) {
+        name = known.get(lower);
+      } else {
+        known.set(lower, name);
+        saveSocial();
       }
       const old = players.get(name);
       if (old && old.ws !== ws) {
         try { old.ws.close(); } catch (e) {}
       }
-      players.set(name, { ws, name, k: m.k | 0, d: m.d | 0, w: m.w | 0, room: null });
+      players.set(name, { ws, name, room: null, busy: false, lastInvite: 0 });
       me = name;
       send(ws, { t: "loggedIn", name });
       pushFriends(name);
       notifyFriends(name);
-
-      const pending = friendReqs.get(name);
-      if (pending) {
-        pending.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
-      }
-
+      const reqs = friendReqs.get(name);
+      if (reqs) reqs.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
       return;
     }
 
@@ -138,49 +162,17 @@ wss.on("connection", (ws) => {
     if (!p || p.ws !== ws) return;
 
     switch (m.t) {
+      case "busy": {
+        p.busy = !!m.on;
+        break;
+      }
+
       case "search": {
-        const q = String(m.q || "").toLowerCase();
+        const q = String(m.q || "").trim().toLowerCase();
         const list = [];
-        players.forEach((o) => {
-          if (o.name !== me && q.length > 0 && o.name.toLowerCase() === q && list.length < 1) {
-            list.push({ name: o.name, online: true });
-          }
-        });
+        const real = known.get(q);
+        if (real && real !== me) list.push({ name: real, online: players.has(real) });
         send(ws, { t: "results", list });
-        break;
-      }
-
-      case "friendReq": {
-        const target = String(m.to || "");
-        if (target.length < 3 || target === me) {
-          send(ws, { t: "error", msg: "Invalid player" });
-          break;
-        }
-        if (friendSet(me).has(target)) {
-          send(ws, { t: "info", msg: "You are already friends" });
-          break;
-        }
-        if (!friendReqs.has(target)) friendReqs.set(target, new Set());
-        friendReqs.get(target).add(me);
-        sendTo(target, { t: "friendReq", from: me, live: true });
-        send(ws, { t: "info", msg: "Friend request sent to " + target });
-        break;
-      }
-
-      case "friendAccept": {
-        const from = String(m.from || "");
-        if (friendReqs.has(me)) friendReqs.get(me).delete(from);
-        friendSet(me).add(from);
-        friendSet(from).add(me);
-        pushFriends(me);
-        pushFriends(from);
-        break;
-      }
-
-      case "friendDecline": {
-        const from = String(m.from || "");
-        if (friendReqs.has(me)) friendReqs.get(me).delete(from);
-        sendTo(from, { t: "info", msg: me + " declined your friend request" });
         break;
       }
 
@@ -191,24 +183,32 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "Player offline" });
           break;
         }
+        if (tp.busy) {
+          send(ws, { t: "error", msg: target + " is in Busy Mode" });
+          break;
+        }
         if (tp.room) {
           send(ws, { t: "error", msg: "Player is busy" });
+          break;
+        }
+        const now = Date.now();
+        if (now - p.lastInvite < INVITE_COOLDOWN) {
+          send(ws, { t: "error", msg: "Wait 3 seconds before inviting again" });
           break;
         }
         if (p.room && p.room !== me) {
           send(ws, { t: "error", msg: "Leave your room first" });
           break;
         }
-        if (!rooms.has(me)) {
-          rooms.set(me, { host: me, guest: null, guestReady: false });
-        }
+        if (!rooms.has(me)) rooms.set(me, { host: me, guest: null, guestReady: false });
         if (rooms.get(me).guest) {
           send(ws, { t: "error", msg: "Room is full" });
           break;
         }
+        p.lastInvite = now;
         p.room = me;
         pending.set(target, me);
-        sendTo(target, { t: "invited", from: me, k: p.k, d: p.d, w: p.w });
+        sendTo(target, { t: "invited", from: me });
         send(ws, { t: "info", msg: "Invite sent to " + target });
         break;
       }
@@ -270,6 +270,68 @@ wss.on("connection", (ws) => {
         if (!r) break;
         const other = r.host === me ? r.guest : r.host;
         if (other) sendTo(other, { t: "relay", data: m.data });
+        break;
+      }
+
+      case "friendReq": {
+        let target = String(m.to || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 16);
+        const lower = target.toLowerCase();
+        if (target.length < 3 || lower === me.toLowerCase()) {
+          send(ws, { t: "error", msg: "Invalid player" });
+          break;
+        }
+        if (known.has(lower)) {
+          target = known.get(lower);
+        } else {
+          known.set(lower, target);
+        }
+        if (fset(friends, me).has(target)) {
+          send(ws, { t: "info", msg: "You are already friends" });
+          break;
+        }
+        if (fset(friendReqs, me).has(target)) {
+          fset(friendReqs, me).delete(target);
+          fset(friends, me).add(target);
+          fset(friends, target).add(me);
+          saveSocial();
+          pushFriends(me);
+          pushFriends(target);
+          break;
+        }
+        fset(friendReqs, target).add(me);
+        saveSocial();
+        sendTo(target, { t: "friendReq", from: me, live: true });
+        send(ws, { t: "info", msg: "Friend request sent to " + target });
+        break;
+      }
+
+      case "friendAccept": {
+        const from = String(m.from || "");
+        const reqs = fset(friendReqs, me);
+        if (!reqs.has(from)) break;
+        reqs.delete(from);
+        fset(friends, me).add(from);
+        fset(friends, from).add(me);
+        saveSocial();
+        pushFriends(me);
+        pushFriends(from);
+        break;
+      }
+
+      case "friendDecline": {
+        const from = String(m.from || "");
+        fset(friendReqs, me).delete(from);
+        saveSocial();
+        break;
+      }
+
+      case "unfriend": {
+        const other = String(m.name || "");
+        fset(friends, me).delete(other);
+        fset(friends, other).delete(me);
+        saveSocial();
+        pushFriends(me);
+        pushFriends(other);
         break;
       }
 
