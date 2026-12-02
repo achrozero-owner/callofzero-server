@@ -124,6 +124,12 @@ wss.on("connection", (ws) => {
       send(ws, { t: "loggedIn", name });
       pushFriends(name);
       notifyFriends(name);
+
+      const pending = friendReqs.get(name);
+      if (pending) {
+        pending.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
+      }
+
       return;
     }
 
@@ -137,7 +143,7 @@ wss.on("connection", (ws) => {
         const list = [];
         players.forEach((o) => {
           if (o.name !== me && q.length > 0 && o.name.toLowerCase() === q && list.length < 1) {
-            list.push({ name: o.name });
+            list.push({ name: o.name, online: true });
           }
         });
         send(ws, { t: "results", list });
@@ -146,8 +152,8 @@ wss.on("connection", (ws) => {
 
       case "friendReq": {
         const target = String(m.to || "");
-        if (!players.has(target) || target === me) {
-          send(ws, { t: "error", msg: "Player is offline" });
+        if (target.length < 3 || target === me) {
+          send(ws, { t: "error", msg: "Invalid player" });
           break;
         }
         if (friendSet(me).has(target)) {
@@ -156,17 +162,14 @@ wss.on("connection", (ws) => {
         }
         if (!friendReqs.has(target)) friendReqs.set(target, new Set());
         friendReqs.get(target).add(me);
-        sendTo(target, { t: "friendReq", from: me });
+        sendTo(target, { t: "friendReq", from: me, live: true });
+        send(ws, { t: "info", msg: "Friend request sent to " + target });
         break;
       }
 
       case "friendAccept": {
         const from = String(m.from || "");
         if (friendReqs.has(me)) friendReqs.get(me).delete(from);
-        if (!players.has(from)) {
-          send(ws, { t: "error", msg: "Player is offline" });
-          break;
-        }
         friendSet(me).add(from);
         friendSet(from).add(me);
         pushFriends(me);
