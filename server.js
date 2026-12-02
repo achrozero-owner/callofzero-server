@@ -27,6 +27,27 @@ function statsOf(name) {
   return p ? { name: p.name, k: p.k, d: p.d, w: p.w } : null;
 }
 
+const friends = new Map();
+const friendReqs = new Map();
+
+function friendSet(name) {
+  if (!friends.has(name)) friends.set(name, new Set());
+  return friends.get(name);
+}
+
+function friendList(name) {
+  return Array.from(friendSet(name)).map((n) => ({ name: n, online: players.has(n) }));
+}
+
+function pushFriends(name) {
+  const p = players.get(name);
+  if (p) send(p.ws, { t: "friends", list: friendList(name) });
+}
+
+function notifyFriends(name) {
+  friendSet(name).forEach((f) => pushFriends(f));
+}
+
 function roomState(r) {
   const h = players.get(r.host);
   const g = r.guest ? players.get(r.guest) : null;
@@ -101,6 +122,8 @@ wss.on("connection", (ws) => {
       players.set(name, { ws, name, k: m.k | 0, d: m.d | 0, w: m.w | 0, room: null });
       me = name;
       send(ws, { t: "loggedIn", name });
+      pushFriends(name);
+      notifyFriends(name);
       return;
     }
 
@@ -113,11 +136,48 @@ wss.on("connection", (ws) => {
         const q = String(m.q || "").toLowerCase();
         const list = [];
         players.forEach((o) => {
-          if (o.name !== me && o.name.toLowerCase().includes(q) && list.length < 12) {
-            list.push(statsOf(o.name));
+          if (o.name !== me && q.length > 0 && o.name.toLowerCase() === q && list.length < 1) {
+            list.push({ name: o.name });
           }
         });
         send(ws, { t: "results", list });
+        break;
+      }
+
+      case "friendReq": {
+        const target = String(m.to || "");
+        if (!players.has(target) || target === me) {
+          send(ws, { t: "error", msg: "Player is offline" });
+          break;
+        }
+        if (friendSet(me).has(target)) {
+          send(ws, { t: "info", msg: "You are already friends" });
+          break;
+        }
+        if (!friendReqs.has(target)) friendReqs.set(target, new Set());
+        friendReqs.get(target).add(me);
+        sendTo(target, { t: "friendReq", from: me });
+        break;
+      }
+
+      case "friendAccept": {
+        const from = String(m.from || "");
+        if (friendReqs.has(me)) friendReqs.get(me).delete(from);
+        if (!players.has(from)) {
+          send(ws, { t: "error", msg: "Player is offline" });
+          break;
+        }
+        friendSet(me).add(from);
+        friendSet(from).add(me);
+        pushFriends(me);
+        pushFriends(from);
+        break;
+      }
+
+      case "friendDecline": {
+        const from = String(m.from || "");
+        if (friendReqs.has(me)) friendReqs.get(me).delete(from);
+        sendTo(from, { t: "info", msg: me + " declined your friend request" });
         break;
       }
 
@@ -221,6 +281,7 @@ wss.on("connection", (ws) => {
     if (p && p.ws === ws) {
       leave(me);
       players.delete(me);
+      notifyFriends(me);
     }
   });
 });
