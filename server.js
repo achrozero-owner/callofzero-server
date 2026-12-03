@@ -1,4 +1,5 @@
 const http = require("http");
+const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const { WebSocketServer } = require("ws");
@@ -7,6 +8,11 @@ const PORT = process.env.PORT || 8080;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const SOCIAL_FILE = path.join(DATA_DIR, "social.json");
 const INVITE_COOLDOWN = 3000;
+const MODERATOR_URL =
+  "https://raw.githubusercontent.com/achrozero-owner/callofzero-server/main/moderator.js";
+const MOD_REFRESH_MS = 60000;
+const TOUR_SLOTS = 15;
+const TOUR_MOD_SLOTS = 3;
 
 const players = new Map();
 const rooms = new Map();
@@ -14,6 +20,17 @@ const pending = new Map();
 const known = new Map();
 const friends = new Map();
 const friendReqs = new Map();
+
+let modSet = new Set(["achrozero"]);
+let modLoadedAt = 0;
+
+const tour = {
+  isPublic: false,
+  players: new Array(TOUR_SLOTS).fill(null),
+  mods: new Array(TOUR_MOD_SLOTS).fill(null),
+  ready: new Set(),
+  started: false
+};
 
 function loadSocial() {
   try {
@@ -42,12 +59,38 @@ function saveSocial() {
 }
 loadSocial();
 
+function fetchText(url, cb) {
+  https.get(url, (res) => {
+    let data = "";
+    res.on("data", (c) => (data += c));
+    res.on("end", () => cb(res.statusCode === 200 ? data : null));
+  }).on("error", () => cb(null));
+}
+
+function refreshModerators() {
+  fetchText(MODERATOR_URL + "?t=" + Date.now(), (txt) => {
+    if (!txt) return;
+    try {
+      const obj = JSON.parse(txt.trim());
+      const list = Array.isArray(obj.moderators) ? obj.moderators : [];
+      modSet = new Set(list.map((n) => String(n).toLowerCase()));
+      modLoadedAt = Date.now();
+    } catch (e) {}
+  });
+}
+refreshModerators();
+setInterval(refreshModerators, MOD_REFRESH_MS);
+
+function isMod(name) {
+  return !!name && modSet.has(String(name).toLowerCase());
+}
+
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
   res.end("Call Of Zero server OK");
 });
 
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, perMessageDeflate: false });
 
 function send(ws, obj) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
@@ -114,8 +157,48 @@ function leave(name) {
   }
 }
 
+function tourVisibleTo(p) {
+  return tour.isPublic || isMod(p.name) || tour.players.some((x) => x === p.name)
+    || tour.mods.some((x) => x === p.name);
+}
+
+function tourPayload() {
+  return {
+    t: "tourState",
+    isPublic: tour.isPublic,
+    players: tour.players,
+    mods: tour.mods,
+    ready: Array.from(tour.ready),
+    started: tour.started
+  };
+}
+
+function broadcastTour() {
+  const state = tourPayload();
+  players.forEach((p) => {
+    if (tourVisibleTo(p)) send(p.ws, state);
+  });
+}
+
+function broadcastTourVis() {
+  players.forEach((p) => {
+    send(p.ws, { t: "tourVis", show: tour.isPublic || isMod(p.name) });
+  });
+}
+
+function removeFromTour(name) {
+  for (let i = 0; i < tour.players.length; i++) {
+    if (tour.players[i] === name) tour.players[i] = null;
+  }
+  for (let i = 0; i < tour.mods.length; i++) {
+    if (tour.mods[i] === name) tour.mods[i] = null;
+  }
+  tour.ready.delete(name);
+}
+
 wss.on("connection", (ws) => {
   let me = null;
+  if (ws._socket && ws._socket.setNoDelay) ws._socket.setNoDelay(true);
 
   ws.on("message", (raw) => {
     let m;
@@ -147,13 +230,21 @@ wss.on("connection", (ws) => {
       if (old && old.ws !== ws) {
         try { old.ws.close(); } catch (e) {}
       }
-      players.set(name, { ws, name, room: null, busy: false, lastInvite: 0 });
+      players.set(name, {
+        ws, name, room: null, busy: false, inGame: false, lastInvite: 0
+      });
       me = name;
-      send(ws, { t: "loggedIn", name });
+      send(ws, {
+        t: "loggedIn",
+        name,
+        isMod: isMod(name),
+        tourShow: tour.isPublic || isMod(name)
+      });
       pushFriends(name);
       notifyFriends(name);
       const reqs = friendReqs.get(name);
       if (reqs) reqs.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
+      send(ws, tourPayload());
       return;
     }
 
@@ -164,6 +255,24 @@ wss.on("connection", (ws) => {
     switch (m.t) {
       case "busy": {
         p.busy = !!m.on;
+        break;
+      }
+
+      case "status": {
+        p.inGame = m.mode === "game";
+        if (p.inGame && rooms.has(me)) {
+          p.inGame = true;
+        }
+        break;
+      }
+
+      case "matchEnd": {
+        p.inGame = false;
+        const r = p.room ? rooms.get(p.room) : null;
+        if (r && r.guest) {
+          r.guestReady = false;
+          broadcastRoom(r);
+        }
         break;
       }
 
@@ -185,6 +294,10 @@ wss.on("connection", (ws) => {
         }
         if (tp.busy) {
           send(ws, { t: "error", msg: target + " is in Busy Mode" });
+          break;
+        }
+        if (tp.inGame) {
+          send(ws, { t: "error", msg: "Player is busy" });
           break;
         }
         if (tp.room) {
@@ -221,6 +334,10 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "Invite expired" });
           break;
         }
+        if (p.inGame || p.busy) {
+          send(ws, { t: "error", msg: "You are busy" });
+          break;
+        }
         r.guest = me;
         r.guestReady = false;
         p.room = host;
@@ -241,6 +358,24 @@ wss.on("connection", (ws) => {
           r.guestReady = !r.guestReady;
           broadcastRoom(r);
         }
+        break;
+      }
+
+      case "kick": {
+        const r = rooms.get(me);
+        const target = String(m.name || "");
+        if (!r || !r.guest || r.guest !== target) {
+          send(ws, { t: "error", msg: "Nobody to kick" });
+          break;
+        }
+        r.guest = null;
+        r.guestReady = false;
+        const gp = players.get(target);
+        if (gp) {
+          gp.room = null;
+          send(gp.ws, { t: "kicked", by: me });
+        }
+        broadcastRoom(r);
         break;
       }
 
@@ -335,6 +470,67 @@ wss.on("connection", (ws) => {
         break;
       }
 
+      case "tourToggle": {
+        if (!isMod(me)) break;
+        tour.isPublic = !!m.on;
+        broadcastTourVis();
+        broadcastTour();
+        break;
+      }
+
+      case "tourJoin": {
+        const slot = Number(m.slot);
+        if (!tour.isPublic && !isMod(me)) {
+          send(ws, { t: "error", msg: "Tournament is private" });
+          break;
+        }
+        if (!(slot >= 0 && slot < TOUR_SLOTS) || tour.players[slot] !== null) break;
+        removeFromTour(me);
+        tour.players[slot] = me;
+        broadcastTour();
+        break;
+      }
+
+      case "tourModSeat": {
+        if (!isMod(me)) break;
+        const slot = Number(m.slot);
+        if (!(slot >= 0 && slot < TOUR_MOD_SLOTS) || tour.mods[slot] !== null) break;
+        removeFromTour(me);
+        tour.mods[slot] = me;
+        broadcastTour();
+        break;
+      }
+
+      case "tourLeave": {
+        removeFromTour(me);
+        broadcastTour();
+        break;
+      }
+
+      case "tourReady": {
+        if (!tour.players.some((x) => x === me)) break;
+        if (tour.ready.has(me)) tour.ready.delete(me);
+        else tour.ready.add(me);
+        broadcastTour();
+        break;
+      }
+
+      case "tourStart": {
+        if (!isMod(me)) break;
+        tour.started = true;
+        broadcastTour();
+        break;
+      }
+
+      case "tourKick": {
+        if (!isMod(me)) break;
+        const target = String(m.name || "");
+        removeFromTour(target);
+        sendTo(target, { t: "tourKicked", by: me });
+        broadcastTour();
+        break;
+      }
+
       default:
         break;
     }
@@ -345,8 +541,10 @@ wss.on("connection", (ws) => {
     const p = players.get(me);
     if (p && p.ws === ws) {
       leave(me);
+      removeFromTour(me);
       players.delete(me);
       notifyFriends(me);
+      broadcastTour();
     }
   });
 });
@@ -358,5 +556,5 @@ setInterval(() => {
 }, 25000);
 
 server.listen(PORT, () => {
-  console.log("Server running on port " + PORT);
+  console.log("Server running on port " + PORT + ", moderators loaded: " + modSet.size);
 });
