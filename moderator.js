@@ -1,3 +1,3 @@
 {
-  "moderators": ["AchroZero"]
+  "moderators": ["AchroZero", "jinsocris", "SPOKER"]
 }
