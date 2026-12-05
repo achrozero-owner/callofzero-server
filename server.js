@@ -9,10 +9,11 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const SOCIAL_FILE = path.join(DATA_DIR, "social.json");
 const INVITE_COOLDOWN = 3000;
 const MODERATOR_URL =
-  "https://raw.githubusercontent.com/achrozero-owner/callofzero-server/main/moderator.js";
+  "https://raw.githubusercontent.com/YOUR-GITHUB-USERNAME/callofzero-server/main/moderator.js";
 const MOD_REFRESH_MS = 60000;
-const TOUR_SLOTS = 15;
+const TOUR_SLOTS = 25;
 const TOUR_MOD_SLOTS = 3;
+const TOUR_MIN = 2;
 
 const players = new Map();
 const rooms = new Map();
@@ -20,16 +21,17 @@ const pending = new Map();
 const known = new Map();
 const friends = new Map();
 const friendReqs = new Map();
+const queue = [];
 
 let modSet = new Set(["achrozero"]);
-let modLoadedAt = 0;
 
 const tour = {
   isPublic: false,
   players: new Array(TOUR_SLOTS).fill(null),
   mods: new Array(TOUR_MOD_SLOTS).fill(null),
   ready: new Set(),
-  started: false
+  started: false,
+  match: null
 };
 
 function loadSocial() {
@@ -74,7 +76,6 @@ function refreshModerators() {
       const obj = JSON.parse(txt.trim());
       const list = Array.isArray(obj.moderators) ? obj.moderators : [];
       modSet = new Set(list.map((n) => String(n).toLowerCase()));
-      modLoadedAt = Date.now();
     } catch (e) {}
   });
 }
@@ -131,6 +132,11 @@ function broadcastRoom(r) {
   if (r.guest) sendTo(r.guest, s);
 }
 
+function removeFromQueue(n) {
+  const i = queue.indexOf(n);
+  if (i >= 0) queue.splice(i, 1);
+}
+
 function leave(name) {
   const p = players.get(name);
   if (!p) return;
@@ -154,6 +160,27 @@ function leave(name) {
       r.guestReady = false;
       broadcastRoom(r);
     }
+  }
+}
+
+function tryMatch() {
+  while (queue.length >= 2) {
+    const a = queue.shift();
+    const b = queue.shift();
+    const pa = players.get(a);
+    const pb = players.get(b);
+    if (!pa) { queue.unshift(b); continue; }
+    if (!pb) { queue.unshift(a); continue; }
+    leave(a);
+    leave(b);
+    rooms.set(a, { host: a, guest: b, guestReady: true, queue: true });
+    pa.room = a;
+    pb.room = a;
+    pa.inGame = true;
+    pb.inGame = true;
+    const s = { t: "start", host: a, guest: b };
+    send(pa.ws, s);
+    send(pb.ws, s);
   }
 }
 
@@ -196,6 +223,44 @@ function removeFromTour(name) {
   tour.ready.delete(name);
 }
 
+function tourEndCheck() {
+  const mt = tour.match;
+  if (!mt || mt.alive.size > 1) return;
+  const winner = mt.alive.size === 1 ? Array.from(mt.alive)[0] : "";
+  mt.names.forEach((n) => {
+    sendTo(n, { t: "tOver", winner });
+    const q = players.get(n);
+    if (q) q.inGame = false;
+  });
+  tour.match = null;
+  tour.started = false;
+  tour.ready.clear();
+  broadcastTour();
+}
+
+function tourDeath(name, fx) {
+  const mt = tour.match;
+  if (!mt || !mt.alive.has(name)) return;
+  mt.alive.delete(name);
+  mt.pos.delete(name);
+  mt.names.forEach((n) => {
+    if (n !== name) sendTo(n, { t: "tEvt", ev: "died", from: name, fx: fx || 0 });
+  });
+  tourEndCheck();
+}
+
+setInterval(() => {
+  const mt = tour.match;
+  if (!mt || mt.pos.size === 0) return;
+  const arr = [];
+  mt.pos.forEach((d, n) => { d.n = n; arr.push(d); });
+  const msg = JSON.stringify({ t: "tSnap", p: arr });
+  mt.alive.forEach((n) => {
+    const q = players.get(n);
+    if (q && q.ws.readyState === 1) q.ws.send(msg);
+  });
+}, 100);
+
 wss.on("connection", (ws) => {
   let me = null;
   if (ws._socket && ws._socket.setNoDelay) ws._socket.setNoDelay(true);
@@ -230,9 +295,7 @@ wss.on("connection", (ws) => {
       if (old && old.ws !== ws) {
         try { old.ws.close(); } catch (e) {}
       }
-      players.set(name, {
-        ws, name, room: null, busy: false, inGame: false, lastInvite: 0
-      });
+      players.set(name, { ws, name, room: null, busy: false, inGame: false, lastInvite: 0 });
       me = name;
       send(ws, {
         t: "loggedIn",
@@ -260,16 +323,45 @@ wss.on("connection", (ws) => {
 
       case "status": {
         p.inGame = m.mode === "game";
-        if (p.inGame && rooms.has(me)) {
-          p.inGame = true;
+        break;
+      }
+
+      case "queue": {
+        if (p.inGame) {
+          send(ws, { t: "error", msg: "You are busy" });
+          break;
         }
+        const r0 = p.room ? rooms.get(p.room) : null;
+        if (r0 && r0.guest) {
+          send(ws, { t: "error", msg: "Leave your room first" });
+          break;
+        }
+        leave(me);
+        removeFromQueue(me);
+        queue.push(me);
+        send(ws, { t: "queued" });
+        tryMatch();
+        break;
+      }
+
+      case "queueCancel": {
+        removeFromQueue(me);
         break;
       }
 
       case "matchEnd": {
         p.inGame = false;
         const r = p.room ? rooms.get(p.room) : null;
-        if (r && r.guest) {
+        if (r && r.queue) {
+          rooms.delete(r.host);
+          const a = players.get(r.host);
+          const b = players.get(r.guest);
+          if (a) a.room = null;
+          if (b) b.room = null;
+          const empty = { t: "room", host: "", guest: "", guestReady: false };
+          if (a) send(a.ws, empty);
+          if (b) send(b.ws, empty);
+        } else if (r && r.guest) {
           r.guestReady = false;
           broadcastRoom(r);
         }
@@ -296,11 +388,7 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: target + " is in Busy Mode" });
           break;
         }
-        if (tp.inGame) {
-          send(ws, { t: "error", msg: "Player is busy" });
-          break;
-        }
-        if (tp.room) {
+        if (tp.inGame || tp.room) {
           send(ws, { t: "error", msg: "Player is busy" });
           break;
         }
@@ -338,6 +426,8 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "You are busy" });
           break;
         }
+        removeFromQueue(host);
+        removeFromQueue(me);
         r.guest = me;
         r.guestReady = false;
         p.room = host;
@@ -396,6 +486,7 @@ wss.on("connection", (ws) => {
       }
 
       case "leave": {
+        removeFromQueue(me);
         leave(me);
         break;
       }
@@ -473,6 +564,16 @@ wss.on("connection", (ws) => {
       case "tourToggle": {
         if (!isMod(me)) break;
         tour.isPublic = !!m.on;
+        if (!tour.isPublic) {
+          for (let i = 0; i < TOUR_SLOTS; i++) {
+            const n = tour.players[i];
+            if (n && !isMod(n)) {
+              tour.players[i] = null;
+              tour.ready.delete(n);
+              sendTo(n, { t: "tourKicked", by: me });
+            }
+          }
+        }
         broadcastTourVis();
         broadcastTour();
         break;
@@ -480,6 +581,10 @@ wss.on("connection", (ws) => {
 
       case "tourJoin": {
         const slot = Number(m.slot);
+        if (tour.match) {
+          send(ws, { t: "error", msg: "Tournament in progress" });
+          break;
+        }
         if (!tour.isPublic && !isMod(me)) {
           send(ws, { t: "error", msg: "Tournament is private" });
           break;
@@ -492,7 +597,7 @@ wss.on("connection", (ws) => {
       }
 
       case "tourModSeat": {
-        if (!isMod(me)) break;
+        if (!isMod(me) || tour.match) break;
         const slot = Number(m.slot);
         if (!(slot >= 0 && slot < TOUR_MOD_SLOTS) || tour.mods[slot] !== null) break;
         removeFromTour(me);
@@ -502,13 +607,14 @@ wss.on("connection", (ws) => {
       }
 
       case "tourLeave": {
+        if (tour.match) break;
         removeFromTour(me);
         broadcastTour();
         break;
       }
 
       case "tourReady": {
-        if (!tour.players.some((x) => x === me)) break;
+        if (tour.match || !tour.players.some((x) => x === me)) break;
         if (tour.ready.has(me)) tour.ready.delete(me);
         else tour.ready.add(me);
         broadcastTour();
@@ -516,18 +622,66 @@ wss.on("connection", (ws) => {
       }
 
       case "tourStart": {
-        if (!isMod(me)) break;
+        if (!isMod(me) || !tour.mods.some((x) => x === me)) {
+          send(ws, { t: "error", msg: "Sit in a moderator slot to start" });
+          break;
+        }
+        if (tour.match) break;
+        const list = tour.players.filter((n) => n && tour.ready.has(n) && players.has(n));
+        if (list.length < TOUR_MIN) {
+          send(ws, { t: "error", msg: "Need at least 2 ready players" });
+          break;
+        }
+        tour.match = { names: new Set(list), alive: new Set(list), pos: new Map() };
         tour.started = true;
+        list.forEach((n, i) => {
+          removeFromQueue(n);
+          leave(n);
+          const q = players.get(n);
+          if (q) {
+            q.inGame = true;
+            send(q.ws, { t: "tourBegin", players: list, idx: i });
+          }
+        });
         broadcastTour();
         break;
       }
 
       case "tourKick": {
-        if (!isMod(me)) break;
+        if (!isMod(me) || tour.match) break;
         const target = String(m.name || "");
         removeFromTour(target);
         sendTo(target, { t: "tourKicked", by: me });
         broadcastTour();
+        break;
+      }
+
+      case "tPos": {
+        const mt = tour.match;
+        if (mt && mt.alive.has(me) && m.d) mt.pos.set(me, m.d);
+        break;
+      }
+
+      case "tEvt": {
+        const mt = tour.match;
+        if (!mt || !mt.names.has(me)) break;
+        if (m.ev === "hit") {
+          const to = String(m.to || "");
+          if (mt.alive.has(to) && mt.alive.has(me)) {
+            sendTo(to, { t: "tEvt", ev: "hit", from: me, dmg: Number(m.dmg) || 0 });
+          }
+        } else if (m.ev === "died") {
+          tourDeath(me, Number(m.fx) || 0);
+        } else if (m.ev === "pad") {
+          mt.alive.forEach((n) => {
+            if (n !== me) sendTo(n, { t: "tEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z });
+          });
+        }
+        break;
+      }
+
+      case "tLeave": {
+        tourDeath(me, 0);
         break;
       }
 
@@ -540,6 +694,8 @@ wss.on("connection", (ws) => {
     if (!me) return;
     const p = players.get(me);
     if (p && p.ws === ws) {
+      tourDeath(me, 0);
+      removeFromQueue(me);
       leave(me);
       removeFromTour(me);
       players.delete(me);
