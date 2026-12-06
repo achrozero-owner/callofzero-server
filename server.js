@@ -10,7 +10,7 @@ const SOCIAL_FILE = path.join(DATA_DIR, "social.json");
 const BAN_FILE = path.join(DATA_DIR, "bans.json");
 const INVITE_COOLDOWN = 3000;
 const MODERATOR_URL =
-  "https://raw.githubusercontent.com/YOUR-GITHUB-USERNAME/callofzero-server/main/moderator.js";
+  "https://raw.githubusercontent.com/achrozero-owner/callofzero-server/main/moderator.js";
 const MOD_REFRESH_MS = 60000;
 const TOUR_SLOTS = 25;
 const TOUR_MOD_SLOTS = 3;
