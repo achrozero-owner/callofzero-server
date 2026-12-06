@@ -9,7 +9,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const SOCIAL_FILE = path.join(DATA_DIR, "social.json");
 const INVITE_COOLDOWN = 3000;
 const MODERATOR_URL =
-  "https://raw.githubusercontent.com/YOUR-GITHUB-USERNAME/callofzero-server/main/moderator.js";
+  "https://raw.githubusercontent.com/achrozero-owner/callofzero-server/main/moderator.js";
 const MOD_REFRESH_MS = 60000;
 const TOUR_SLOTS = 25;
 const TOUR_MOD_SLOTS = 3;
@@ -675,6 +675,18 @@ wss.on("connection", (ws) => {
         } else if (m.ev === "pad") {
           mt.alive.forEach((n) => {
             if (n !== me) sendTo(n, { t: "tEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z });
+          });
+        } else if (m.ev === "shot") {
+          const a = mt.pos.get(me);
+          mt.alive.forEach((n) => {
+            if (n === me) return;
+            const b = mt.pos.get(n);
+            if (a && b) {
+              const dx = a.x - b.x;
+              const dz = a.z - b.z;
+              if (dx * dx + dz * dz > 4900) return;
+            }
+            sendTo(n, { t: "tEvt", ev: "shot", from: me, g: Number(m.g) || 0 });
           });
         }
         break;
