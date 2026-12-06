@@ -7,9 +7,10 @@ const { WebSocketServer } = require("ws");
 const PORT = process.env.PORT || 8080;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const SOCIAL_FILE = path.join(DATA_DIR, "social.json");
+const BAN_FILE = path.join(DATA_DIR, "bans.json");
 const INVITE_COOLDOWN = 3000;
 const MODERATOR_URL =
-  "https://raw.githubusercontent.com/achrozero-owner/callofzero-server/main/moderator.js";
+  "https://raw.githubusercontent.com/YOUR-GITHUB-USERNAME/callofzero-server/main/moderator.js";
 const MOD_REFRESH_MS = 60000;
 const TOUR_SLOTS = 25;
 const TOUR_MOD_SLOTS = 3;
@@ -21,6 +22,7 @@ const pending = new Map();
 const known = new Map();
 const friends = new Map();
 const friendReqs = new Map();
+const bans = new Map();
 const queue = [];
 
 let modSet = new Set(["achrozero"]);
@@ -43,6 +45,24 @@ function loadSocial() {
   } catch (e) {}
 }
 
+function loadBans() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(BAN_FILE, "utf8"));
+    Object.keys(raw).forEach((k) => bans.set(k, raw[k]));
+  } catch (e) {}
+}
+
+function saveBans() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const o = {};
+    bans.forEach((v, k) => { o[k] = v; });
+    fs.writeFileSync(BAN_FILE, JSON.stringify(o));
+  } catch (e) {
+    console.log("ban save failed", e.message);
+  }
+}
+
 let saveTimer = null;
 function saveSocial() {
   if (saveTimer) return;
@@ -60,6 +80,7 @@ function saveSocial() {
   }, 1500);
 }
 loadSocial();
+loadBans();
 
 function fetchText(url, cb) {
   https.get(url, (res) => {
@@ -223,11 +244,17 @@ function removeFromTour(name) {
   tour.ready.delete(name);
 }
 
+function tourSend(mt, obj, except) {
+  mt.alive.forEach((n) => { if (n !== except) sendTo(n, obj); });
+  mt.specs.forEach((n) => { if (n !== except) sendTo(n, obj); });
+}
+
 function tourEndCheck() {
   const mt = tour.match;
   if (!mt || mt.alive.size > 1) return;
   const winner = mt.alive.size === 1 ? Array.from(mt.alive)[0] : "";
-  mt.names.forEach((n) => {
+  const all = new Set([...mt.names, ...mt.specs]);
+  all.forEach((n) => {
     sendTo(n, { t: "tOver", winner });
     const q = players.get(n);
     if (q) q.inGame = false;
@@ -243,9 +270,8 @@ function tourDeath(name, fx) {
   if (!mt || !mt.alive.has(name)) return;
   mt.alive.delete(name);
   mt.pos.delete(name);
-  mt.names.forEach((n) => {
-    if (n !== name) sendTo(n, { t: "tEvt", ev: "died", from: name, fx: fx || 0 });
-  });
+  mt.specs.add(name);
+  tourSend(mt, { t: "tEvt", ev: "died", from: name, fx: fx || 0 }, name);
   tourEndCheck();
 }
 
@@ -255,7 +281,8 @@ setInterval(() => {
   const arr = [];
   mt.pos.forEach((d, n) => { d.n = n; arr.push(d); });
   const msg = JSON.stringify({ t: "tSnap", p: arr });
-  mt.alive.forEach((n) => {
+  const recv = new Set([...mt.alive, ...mt.specs]);
+  recv.forEach((n) => {
     const q = players.get(n);
     if (q && q.ws.readyState === 1) q.ws.send(msg);
   });
@@ -285,6 +312,12 @@ wss.on("connection", (ws) => {
         return;
       }
       const lower = name.toLowerCase();
+      const ban = bans.get(lower);
+      if (ban) {
+        send(ws, { t: "banned", reason: ban.reason });
+        setTimeout(() => { try { ws.close(); } catch (e) {} }, 400);
+        return;
+      }
       if (known.has(lower)) {
         name = known.get(lower);
       } else {
@@ -385,7 +418,7 @@ wss.on("connection", (ws) => {
           break;
         }
         if (tp.busy) {
-          send(ws, { t: "error", msg: target + " is in Busy Mode" });
+          send(ws, { t: "error", msg: "Player is on Busy Mode" });
           break;
         }
         if (tp.inGame || tp.room) {
@@ -561,6 +594,72 @@ wss.on("connection", (ws) => {
         break;
       }
 
+      case "modSearch": {
+        if (!isMod(me)) break;
+        const q = String(m.q || "").trim().toLowerCase();
+        const found = [];
+        if (q.length > 0) {
+          known.forEach((real, low) => {
+            if (low.includes(q)) {
+              const b = bans.get(low);
+              found.push({ n: real, b: !!b, r: b ? b.reason : "", s: low.startsWith(q) ? 0 : 1 });
+            }
+          });
+        }
+        found.sort((a, b) => a.s - b.s || a.n.localeCompare(b.n));
+        send(ws, { t: "modResults", list: found.slice(0, 5).map((x) => ({ n: x.n, b: x.b, r: x.r })) });
+        break;
+      }
+
+      case "modBan": {
+        if (!isMod(me)) break;
+        const low = String(m.name || "").toLowerCase();
+        const real = known.get(low);
+        const reason = String(m.reason || "").trim().slice(0, 120);
+        if (!real) {
+          send(ws, { t: "error", msg: "Account not found" });
+          break;
+        }
+        if (isMod(real)) {
+          send(ws, { t: "error", msg: "You cannot ban a moderator" });
+          break;
+        }
+        if (reason.length === 0) {
+          send(ws, { t: "error", msg: "Reason required" });
+          break;
+        }
+        bans.set(low, { name: real, reason, by: me, at: Date.now() });
+        saveBans();
+        const tp = players.get(real);
+        if (tp) {
+          send(tp.ws, { t: "banned", reason });
+          setTimeout(() => { try { tp.ws.close(); } catch (e) {} }, 400);
+        }
+        send(ws, { t: "modOk", msg: real + " was banned" });
+        break;
+      }
+
+      case "modUnban": {
+        if (!isMod(me)) break;
+        const low = String(m.name || "").toLowerCase();
+        if (bans.delete(low)) {
+          saveBans();
+          send(ws, { t: "modOk", msg: (known.get(low) || low) + " was unbanned" });
+        } else {
+          send(ws, { t: "error", msg: "That account is not banned" });
+        }
+        break;
+      }
+
+      case "modAnnounce": {
+        if (!isMod(me)) break;
+        const text = String(m.text || "").trim().slice(0, 160);
+        if (text.length === 0) break;
+        players.forEach((q) => send(q.ws, { t: "announce", text, by: me }));
+        send(ws, { t: "modOk", msg: "Announcement sent" });
+        break;
+      }
+
       case "tourToggle": {
         if (!isMod(me)) break;
         tour.isPublic = !!m.on;
@@ -632,7 +731,13 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "Need at least 2 ready players" });
           break;
         }
-        tour.match = { names: new Set(list), alive: new Set(list), pos: new Map() };
+        const specs = tour.mods.filter((n) => n && players.has(n));
+        tour.match = {
+          names: new Set(list),
+          alive: new Set(list),
+          specs: new Set(specs),
+          pos: new Map()
+        };
         tour.started = true;
         list.forEach((n, i) => {
           removeFromQueue(n);
@@ -640,7 +745,14 @@ wss.on("connection", (ws) => {
           const q = players.get(n);
           if (q) {
             q.inGame = true;
-            send(q.ws, { t: "tourBegin", players: list, idx: i });
+            send(q.ws, { t: "tourBegin", players: list, idx: i, role: "p" });
+          }
+        });
+        specs.forEach((n) => {
+          const q = players.get(n);
+          if (q) {
+            q.inGame = true;
+            send(q.ws, { t: "tourBegin", players: list, idx: -1, role: "s" });
           }
         });
         broadcastTour();
@@ -664,21 +776,21 @@ wss.on("connection", (ws) => {
 
       case "tEvt": {
         const mt = tour.match;
-        if (!mt || !mt.names.has(me)) break;
+        if (!mt || !mt.alive.has(me)) break;
         if (m.ev === "hit") {
           const to = String(m.to || "");
-          if (mt.alive.has(to) && mt.alive.has(me)) {
+          if (mt.alive.has(to)) {
             sendTo(to, { t: "tEvt", ev: "hit", from: me, dmg: Number(m.dmg) || 0 });
           }
         } else if (m.ev === "died") {
           tourDeath(me, Number(m.fx) || 0);
         } else if (m.ev === "pad") {
-          mt.alive.forEach((n) => {
-            if (n !== me) sendTo(n, { t: "tEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z });
-          });
+          tourSend(mt, { t: "tEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z }, me);
         } else if (m.ev === "shot") {
           const a = mt.pos.get(me);
-          mt.alive.forEach((n) => {
+          const msg = { t: "tEvt", ev: "shot", from: me, g: Number(m.g) || 0 };
+          const recv = new Set([...mt.alive, ...mt.specs]);
+          recv.forEach((n) => {
             if (n === me) return;
             const b = mt.pos.get(n);
             if (a && b) {
@@ -686,14 +798,19 @@ wss.on("connection", (ws) => {
               const dz = a.z - b.z;
               if (dx * dx + dz * dz > 4900) return;
             }
-            sendTo(n, { t: "tEvt", ev: "shot", from: me, g: Number(m.g) || 0 });
+            sendTo(n, msg);
           });
         }
         break;
       }
 
       case "tLeave": {
-        tourDeath(me, 0);
+        const mt = tour.match;
+        if (mt) {
+          tourDeath(me, 0);
+          mt.specs.delete(me);
+        }
+        p.inGame = false;
         break;
       }
 
@@ -707,6 +824,7 @@ wss.on("connection", (ws) => {
     const p = players.get(me);
     if (p && p.ws === ws) {
       tourDeath(me, 0);
+      if (tour.match) tour.match.specs.delete(me);
       removeFromQueue(me);
       leave(me);
       removeFromTour(me);
