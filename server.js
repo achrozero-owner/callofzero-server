@@ -25,6 +25,59 @@ const friendReqs = new Map();
 const bans = new Map();
 const queue = [];
 
+const FFA_MAX = 12;
+const ffa = [new Map(), new Map()];
+const gHist = [];
+
+function ffaCountMsg() {
+  return { t: "ffaCount", a: ffa[0].size, b: ffa[1].size };
+}
+
+function ffaLeave(name) {
+  for (let m = 0; m < 2; m++) {
+    if (ffa[m].delete(name)) {
+      ffa[m].forEach((v, n) => sendTo(n, { t: "fOut", n: name }));
+    }
+  }
+  const p = players.get(name);
+  if (p) {
+    p.ffa = -1;
+    p.active = false;
+  }
+}
+
+setInterval(() => {
+  for (let m = 0; m < 2; m++) {
+    const room = ffa[m];
+    if (room.size < 2) continue;
+    const arr = [];
+    room.forEach((v, n) => {
+      if (v.pos && v.pos !== v.sent) {
+        v.sent = v.pos;
+        v.pos.n = n;
+        arr.push(v.pos);
+      }
+    });
+    if (arr.length === 0) continue;
+    const msg = JSON.stringify({ t: "fSnap", p: arr });
+    room.forEach((v, n) => {
+      const q = players.get(n);
+      if (q && q.ws.readyState === 1) q.ws.send(msg);
+    });
+  }
+}, 100);
+
+setInterval(() => {
+  const now = Date.now();
+  players.forEach((p) => {
+    if (p.active && now - p.last > 4000) {
+      try {
+        p.ws.terminate();
+      } catch (e) {}
+    }
+  });
+}, 1000);
+
 let modSet = new Set(["achrozero"]);
 
 const tour = {
@@ -56,7 +109,9 @@ function saveBans() {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     const o = {};
-    bans.forEach((v, k) => { o[k] = v; });
+    bans.forEach((v, k) => {
+      o[k] = v;
+    });
     fs.writeFileSync(BAN_FILE, JSON.stringify(o));
   } catch (e) {
     console.log("ban save failed", e.message);
@@ -71,8 +126,12 @@ function saveSocial() {
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
       const out = { known: Array.from(known.values()), friends: {}, reqs: {} };
-      friends.forEach((v, k) => { out.friends[k] = Array.from(v); });
-      friendReqs.forEach((v, k) => { out.reqs[k] = Array.from(v); });
+      friends.forEach((v, k) => {
+        out.friends[k] = Array.from(v);
+      });
+      friendReqs.forEach((v, k) => {
+        out.reqs[k] = Array.from(v);
+      });
       fs.writeFileSync(SOCIAL_FILE, JSON.stringify(out));
     } catch (e) {
       console.log("save failed", e.message);
@@ -129,7 +188,10 @@ function fset(map, name) {
 }
 
 function friendList(name) {
-  const list = Array.from(fset(friends, name)).map((n) => ({ name: n, online: players.has(n) }));
+  const list = Array.from(fset(friends, name)).map((n) => ({
+    name: n,
+    online: players.has(n)
+  }));
   list.sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.name.localeCompare(b.name));
   return list;
 }
@@ -190,8 +252,14 @@ function tryMatch() {
     const b = queue.shift();
     const pa = players.get(a);
     const pb = players.get(b);
-    if (!pa) { queue.unshift(b); continue; }
-    if (!pb) { queue.unshift(a); continue; }
+    if (!pa) {
+      queue.unshift(b);
+      continue;
+    }
+    if (!pb) {
+      queue.unshift(a);
+      continue;
+    }
     leave(a);
     leave(b);
     rooms.set(a, { host: a, guest: b, guestReady: true, queue: true });
@@ -245,8 +313,12 @@ function removeFromTour(name) {
 }
 
 function tourSend(mt, obj, except) {
-  mt.alive.forEach((n) => { if (n !== except) sendTo(n, obj); });
-  mt.specs.forEach((n) => { if (n !== except) sendTo(n, obj); });
+  mt.alive.forEach((n) => {
+    if (n !== except) sendTo(n, obj);
+  });
+  mt.specs.forEach((n) => {
+    if (n !== except) sendTo(n, obj);
+  });
 }
 
 function tourEndCheck() {
@@ -279,7 +351,10 @@ setInterval(() => {
   const mt = tour.match;
   if (!mt || mt.pos.size === 0) return;
   const arr = [];
-  mt.pos.forEach((d, n) => { d.n = n; arr.push(d); });
+  mt.pos.forEach((d, n) => {
+    d.n = n;
+    arr.push(d);
+  });
   const msg = JSON.stringify({ t: "tSnap", p: arr });
   const recv = new Set([...mt.alive, ...mt.specs]);
   recv.forEach((n) => {
@@ -315,7 +390,11 @@ wss.on("connection", (ws) => {
       const ban = bans.get(lower);
       if (ban) {
         send(ws, { t: "banned", reason: ban.reason });
-        setTimeout(() => { try { ws.close(); } catch (e) {} }, 400);
+        setTimeout(() => {
+          try {
+            ws.close();
+          } catch (e) {}
+        }, 400);
         return;
       }
       if (known.has(lower)) {
@@ -326,9 +405,22 @@ wss.on("connection", (ws) => {
       }
       const old = players.get(name);
       if (old && old.ws !== ws) {
-        try { old.ws.close(); } catch (e) {}
+        try {
+          old.ws.close();
+        } catch (e) {}
       }
-      players.set(name, { ws, name, room: null, busy: false, inGame: false, lastInvite: 0 });
+      players.set(name, {
+        ws,
+        name,
+        room: null,
+        busy: false,
+        inGame: false,
+        lastInvite: 0,
+        last: Date.now(),
+        active: false,
+        ffa: -1,
+        lastChat: 0
+      });
       me = name;
       send(ws, {
         t: "loggedIn",
@@ -341,12 +433,14 @@ wss.on("connection", (ws) => {
       const reqs = friendReqs.get(name);
       if (reqs) reqs.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
       send(ws, tourPayload());
+      send(ws, { t: "ghist", list: gHist });
       return;
     }
 
     if (!me) return;
     const p = players.get(me);
     if (!p || p.ws !== ws) return;
+    p.last = Date.now();
 
     switch (m.t) {
       case "busy": {
@@ -356,6 +450,7 @@ wss.on("connection", (ws) => {
 
       case "status": {
         p.inGame = m.mode === "game";
+        if (m.mode !== "game") p.active = false;
         break;
       }
 
@@ -384,6 +479,7 @@ wss.on("connection", (ws) => {
 
       case "matchEnd": {
         p.inGame = false;
+        p.active = false;
         const r = p.room ? rooms.get(p.room) : null;
         if (r && r.queue) {
           rooms.delete(r.host);
@@ -519,16 +615,142 @@ wss.on("connection", (ws) => {
       }
 
       case "leave": {
+        p.active = false;
         removeFromQueue(me);
         leave(me);
         break;
       }
 
       case "relay": {
+        p.active = true;
         const r = p.room ? rooms.get(p.room) : null;
         if (!r) break;
         const other = r.host === me ? r.guest : r.host;
         if (other) sendTo(other, { t: "relay", data: m.data });
+        break;
+      }
+
+      case "pm": {
+        const to = String(m.to || "");
+        const text = String(m.text || "").trim().slice(0, 200);
+        const now = Date.now();
+        if (!text || now - p.lastChat < 400) break;
+        p.lastChat = now;
+        if (!fset(friends, me).has(to)) {
+          send(ws, { t: "error", msg: "You can only message friends" });
+          break;
+        }
+        const tp = players.get(to);
+        if (!tp) {
+          send(ws, { t: "pmFail", to, msg: "Player is offline" });
+          break;
+        }
+        send(tp.ws, { t: "pm", from: me, text });
+        break;
+      }
+
+      case "gchat": {
+        const text = String(m.text || "").trim().slice(0, 160);
+        const now = Date.now();
+        if (!text || now - p.lastChat < 700) break;
+        p.lastChat = now;
+        const mod = isMod(me);
+        gHist.push({ f: me, t: text, m: mod });
+        if (gHist.length > 40) gHist.shift();
+        const msg = { t: "gmsg", from: me, text, m: mod };
+        players.forEach((q) => send(q.ws, msg));
+        break;
+      }
+
+      case "gHist": {
+        send(ws, { t: "ghist", list: gHist });
+        break;
+      }
+
+      case "ffaCount": {
+        send(ws, ffaCountMsg());
+        break;
+      }
+
+      case "ffaJoin": {
+        const mp = Number(m.map);
+        if (!(mp === 0 || mp === 1)) break;
+        if (tour.match || p.room) {
+          send(ws, { t: "error", msg: "Leave your room first" });
+          break;
+        }
+        ffaLeave(me);
+        if (ffa[mp].size >= FFA_MAX) {
+          send(ws, { t: "error", msg: "Lobby is full" });
+          break;
+        }
+        removeFromQueue(me);
+        const others = Array.from(ffa[mp].keys());
+        ffa[mp].set(me, { pos: null, sent: null, kills: 0 });
+        p.ffa = mp;
+        p.inGame = true;
+        send(ws, { t: "ffaJoined", map: mp, names: others });
+        others.forEach((n) => sendTo(n, { t: "fIn", n: me }));
+        break;
+      }
+
+      case "ffaPos": {
+        if (p.ffa < 0 || !m.d) break;
+        const v = ffa[p.ffa].get(me);
+        if (v) v.pos = m.d;
+        p.active = true;
+        break;
+      }
+
+      case "ffaEvt": {
+        if (p.ffa < 0) break;
+        const room = ffa[p.ffa];
+        if (m.ev === "hit") {
+          const to = String(m.to || "");
+          if (room.has(to)) {
+            sendTo(to, { t: "fEvt", ev: "hit", from: me, dmg: Number(m.dmg) || 0 });
+          }
+        } else if (m.ev === "died") {
+          const by = String(m.by || "");
+          const v = room.get(me);
+          if (v) {
+            v.pos = null;
+            v.sent = null;
+          }
+          if (by && by !== me && room.has(by)) {
+            const kv = room.get(by);
+            kv.kills++;
+            sendTo(by, { t: "fKill", k: kv.kills });
+          }
+          room.forEach((x, n) => {
+            if (n !== me) {
+              sendTo(n, { t: "fEvt", ev: "died", from: me, fx: Number(m.fx) || 0 });
+            }
+          });
+        } else if (m.ev === "pad") {
+          room.forEach((x, n) => {
+            if (n !== me) {
+              sendTo(n, { t: "fEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z });
+            }
+          });
+        } else if (m.ev === "shot") {
+          const a = room.get(me) && room.get(me).pos;
+          room.forEach((x, n) => {
+            if (n === me) return;
+            if (a && x.pos) {
+              const dx = a.x - x.pos.x;
+              const dz = a.z - x.pos.z;
+              if (dx * dx + dz * dz > 4900) return;
+            }
+            sendTo(n, { t: "fEvt", ev: "shot", from: me, g: Number(m.g) || 0 });
+          });
+        }
+        break;
+      }
+
+      case "ffaLeave": {
+        ffaLeave(me);
+        p.inGame = false;
         break;
       }
 
@@ -602,12 +824,20 @@ wss.on("connection", (ws) => {
           known.forEach((real, low) => {
             if (low.includes(q)) {
               const b = bans.get(low);
-              found.push({ n: real, b: !!b, r: b ? b.reason : "", s: low.startsWith(q) ? 0 : 1 });
+              found.push({
+                n: real,
+                b: !!b,
+                r: b ? b.reason : "",
+                s: low.startsWith(q) ? 0 : 1
+              });
             }
           });
         }
         found.sort((a, b) => a.s - b.s || a.n.localeCompare(b.n));
-        send(ws, { t: "modResults", list: found.slice(0, 5).map((x) => ({ n: x.n, b: x.b, r: x.r })) });
+        send(ws, {
+          t: "modResults",
+          list: found.slice(0, 5).map((x) => ({ n: x.n, b: x.b, r: x.r }))
+        });
         break;
       }
 
@@ -633,7 +863,11 @@ wss.on("connection", (ws) => {
         const tp = players.get(real);
         if (tp) {
           send(tp.ws, { t: "banned", reason });
-          setTimeout(() => { try { tp.ws.close(); } catch (e) {} }, 400);
+          setTimeout(() => {
+            try {
+              tp.ws.close();
+            } catch (e) {}
+          }, 400);
         }
         send(ws, { t: "modOk", msg: real + " was banned" });
         break;
@@ -707,6 +941,7 @@ wss.on("connection", (ws) => {
 
       case "tourLeave": {
         if (tour.match) break;
+        p.active = false;
         removeFromTour(me);
         broadcastTour();
         break;
@@ -771,6 +1006,7 @@ wss.on("connection", (ws) => {
       case "tPos": {
         const mt = tour.match;
         if (mt && mt.alive.has(me) && m.d) mt.pos.set(me, m.d);
+        p.active = true;
         break;
       }
 
@@ -811,6 +1047,7 @@ wss.on("connection", (ws) => {
           mt.specs.delete(me);
         }
         p.inGame = false;
+        p.active = false;
         break;
       }
 
@@ -826,6 +1063,7 @@ wss.on("connection", (ws) => {
       tourDeath(me, 0);
       if (tour.match) tour.match.specs.delete(me);
       removeFromQueue(me);
+      ffaLeave(me);
       leave(me);
       removeFromTour(me);
       players.delete(me);
