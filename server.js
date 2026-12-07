@@ -1,3 +1,4 @@
+
 const http = require("http");
 const https = require("https");
 const fs = require("fs");
@@ -9,6 +10,12 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const SOCIAL_FILE = path.join(DATA_DIR, "social.json");
 const BAN_FILE = path.join(DATA_DIR, "bans.json");
 const INVITE_COOLDOWN = 3000;
+const SCORE_FILE = path.join(DATA_DIR, "scores.json");
+const KILL_PTS = 15;
+const HEAD_PTS = 20;
+const scores = new Map();
+const seenKills = new Set();
+
 const MODERATOR_URL =
   "https://raw.githubusercontent.com/achrozero-owner/callofzero-server/main/moderator.js";
 const MOD_REFRESH_MS = 60000;
@@ -105,6 +112,50 @@ function loadBans() {
   } catch (e) {}
 }
 
+function loadScores() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(SCORE_FILE, "utf8"));
+    Object.keys(raw).forEach((k) => scores.set(k, raw[k]));
+  } catch (e) {}
+}
+
+let scoreTimer = null;
+
+function saveScores() {
+  if (scoreTimer) return;
+  scoreTimer = setTimeout(() => {
+    scoreTimer = null;
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const o = {};
+      scores.forEach((v, k) => {
+        o[k] = v;
+      });
+      fs.writeFileSync(SCORE_FILE, JSON.stringify(o));
+    } catch (e) {
+      console.log("score save failed", e.message);
+    }
+  }, 2000);
+}
+
+function addScore(name, pts) {
+  const low = name.toLowerCase();
+  const real = known.get(low) || name;
+  scores.set(real, (scores.get(real) || 0) + pts);
+  saveScores();
+}
+
+function leaderboardList() {
+  const arr = [];
+  scores.forEach((v, k) => arr.push({ n: k, s: v }));
+  arr.sort((a, b) => b.s - a.s || a.n.localeCompare(b.n));
+  return arr.slice(0, 50).map((x, i) => ({
+    r: i + 1,
+    n: x.n,
+    s: x.s
+  }));
+}
+
 function saveBans() {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -119,6 +170,7 @@ function saveBans() {
 }
 
 let saveTimer = null;
+
 function saveSocial() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
@@ -138,8 +190,10 @@ function saveSocial() {
     }
   }, 1500);
 }
+
 loadSocial();
 loadBans();
+loadScores();
 
 function fetchText(url, cb) {
   https.get(url, (res) => {
@@ -159,6 +213,7 @@ function refreshModerators() {
     } catch (e) {}
   });
 }
+
 refreshModerators();
 setInterval(refreshModerators, MOD_REFRESH_MS);
 
@@ -667,6 +722,41 @@ wss.on("connection", (ws) => {
         break;
       }
 
+      case "lbGet": {
+        send(ws, { t: "lb", list: leaderboardList() });
+        break;
+      }
+
+      case "killScore": {
+        const killer = me;
+        const victim = String(m.victim || "");
+        const kid = String(m.killId || "");
+        const mode = m.mode === "ffa" ? "ffa" : "mp";
+        const key = killer + "|" + victim + "|" + kid;
+
+        if (!kid || !victim || victim === killer || !players.has(victim)) break;
+        if (!players.has(victim) || isMod(victim) && false) break;
+        if (seenKills.has(key)) break;
+
+        const tp = players.get(victim);
+
+        if (mode === "mp" && (!p.room || !tp.room || p.room !== tp.room)) break;
+        if (mode === "ffa" && (p.ffa < 0 || p.ffa !== tp.ffa)) break;
+
+        seenKills.add(key);
+        if (seenKills.size > 20000) seenKills.clear();
+
+        const pts = m.head ? HEAD_PTS : KILL_PTS;
+        addScore(killer, pts);
+
+        send(ws, {
+          t: "scoreAdd",
+          pts,
+          total: scores.get(known.get(killer.toLowerCase()) || killer) || 0
+        });
+        break;
+      }
+
       case "ffaCount": {
         send(ws, ffaCountMsg());
         break;
@@ -705,6 +795,7 @@ wss.on("connection", (ws) => {
       case "ffaEvt": {
         if (p.ffa < 0) break;
         const room = ffa[p.ffa];
+
         if (m.ev === "hit") {
           const to = String(m.to || "");
           if (room.has(to)) {
@@ -713,15 +804,26 @@ wss.on("connection", (ws) => {
         } else if (m.ev === "died") {
           const by = String(m.by || "");
           const v = room.get(me);
+
           if (v) {
             v.pos = null;
             v.sent = null;
           }
+
           if (by && by !== me && room.has(by)) {
             const kv = room.get(by);
             kv.kills++;
-            sendTo(by, { t: "fKill", k: kv.kills });
+
+            room.forEach((x, n) => {
+              sendTo(n, {
+                t: "fKill",
+                n: by,
+                v: me,
+                k: kv.kills
+              });
+            });
           }
+
           room.forEach((x, n) => {
             if (n !== me) {
               sendTo(n, { t: "fEvt", ev: "died", from: me, fx: Number(m.fx) || 0 });
