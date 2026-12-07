@@ -1,4 +1,3 @@
-
 const http = require("http");
 const https = require("https");
 const fs = require("fs");
@@ -735,7 +734,6 @@ wss.on("connection", (ws) => {
         const key = killer + "|" + victim + "|" + kid;
 
         if (!kid || !victim || victim === killer || !players.has(victim)) break;
-        if (!players.has(victim) || isMod(victim) && false) break;
         if (seenKills.has(key)) break;
 
         const tp = players.get(victim);
