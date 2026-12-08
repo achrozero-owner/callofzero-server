@@ -1,3 +1,4 @@
+
 const http = require("http");
 const https = require("https");
 const fs = require("fs");
@@ -10,8 +11,6 @@ const SOCIAL_FILE = path.join(DATA_DIR, "social.json");
 const BAN_FILE = path.join(DATA_DIR, "bans.json");
 const INVITE_COOLDOWN = 3000;
 const SCORE_FILE = path.join(DATA_DIR, "scores.json");
-const KILL_PTS = 15;
-const HEAD_PTS = 20;
 const scores = new Map();
 const seenKills = new Set();
 
@@ -58,7 +57,7 @@ setInterval(() => {
     if (room.size < 2) continue;
     const arr = [];
     room.forEach((v, n) => {
-      if (v.pos && v.pos !== v.sent) {
+      if (!v.dead && v.pos && v.pos !== v.sent) {
         v.sent = v.pos;
         v.pos.n = n;
         arr.push(v.pos);
@@ -76,7 +75,7 @@ setInterval(() => {
 setInterval(() => {
   const now = Date.now();
   players.forEach((p) => {
-    if (p.active && now - p.last > 4000) {
+    if (p.active && now - p.last > 12000) {
       try {
         p.ws.terminate();
       } catch (e) {}
@@ -138,10 +137,10 @@ function saveScores() {
 }
 
 function addScore(name, pts) {
-  const low = name.toLowerCase();
-  const real = known.get(low) || name;
+  const real = known.get(name.toLowerCase()) || name;
   scores.set(real, (scores.get(real) || 0) + pts);
   saveScores();
+  return scores.get(real);
 }
 
 function leaderboardList() {
@@ -430,6 +429,10 @@ wss.on("connection", (ws) => {
     }
 
     if (m.t === "ping") {
+      if (me) {
+        const pp = players.get(me);
+        if (pp) pp.last = Date.now();
+      }
       send(ws, { t: "pong", n: m.n });
       return;
     }
@@ -473,7 +476,8 @@ wss.on("connection", (ws) => {
         last: Date.now(),
         active: false,
         ffa: -1,
-        lastChat: 0
+        lastChat: 0,
+        lastScore: 0
       });
       me = name;
       send(ws, {
@@ -727,31 +731,19 @@ wss.on("connection", (ws) => {
       }
 
       case "killScore": {
-        const killer = me;
         const victim = String(m.victim || "");
         const kid = String(m.killId || "");
-        const mode = m.mode === "ffa" ? "ffa" : "mp";
-        const key = killer + "|" + victim + "|" + kid;
-
-        if (!kid || !victim || victim === killer || !players.has(victim)) break;
-        if (seenKills.has(key)) break;
-
         const tp = players.get(victim);
-
-        if (mode === "mp" && (!p.room || !tp.room || p.room !== tp.room)) break;
-        if (mode === "ffa" && (p.ffa < 0 || p.ffa !== tp.ffa)) break;
-
+        const now = Date.now();
+        if (!kid || !tp || victim === me || !p.room || p.room !== tp.room || p.ffa >= 0) break;
+        if (now - (p.lastScore || 0) < 3000) break;
+        const key = me + "|" + victim + "|" + kid;
+        if (seenKills.has(key)) break;
         seenKills.add(key);
         if (seenKills.size > 20000) seenKills.clear();
-
-        const pts = m.head ? HEAD_PTS : KILL_PTS;
-        addScore(killer, pts);
-
-        send(ws, {
-          t: "scoreAdd",
-          pts,
-          total: scores.get(known.get(killer.toLowerCase()) || killer) || 0
-        });
+        p.lastScore = now;
+        const pts = m.head ? 20 : 15;
+        send(ws, { t: "scoreAdd", pts, total: addScore(me, pts) });
         break;
       }
 
@@ -774,7 +766,7 @@ wss.on("connection", (ws) => {
         }
         removeFromQueue(me);
         const others = Array.from(ffa[mp].keys());
-        ffa[mp].set(me, { pos: null, sent: null, kills: 0 });
+        ffa[mp].set(me, { pos: null, sent: null, kills: 0, dead: false, deadAt: 0, lastHit: null });
         p.ffa = mp;
         p.inGame = true;
         send(ws, { t: "ffaJoined", map: mp, names: others });
@@ -785,7 +777,15 @@ wss.on("connection", (ws) => {
       case "ffaPos": {
         if (p.ffa < 0 || !m.d) break;
         const v = ffa[p.ffa].get(me);
-        if (v) v.pos = m.d;
+        if (!v) break;
+        if (v.dead) {
+          if (Date.now() - v.deadAt < 4000) break;
+          v.dead = false;
+          ffa[p.ffa].forEach((x, n) => {
+            if (n !== me) sendTo(n, { t: "fEvt", ev: "spawn", from: me });
+          });
+        }
+        v.pos = m.d;
         p.active = true;
         break;
       }
@@ -793,48 +793,38 @@ wss.on("connection", (ws) => {
       case "ffaEvt": {
         if (p.ffa < 0) break;
         const room = ffa[p.ffa];
-
+        const mine = room.get(me);
+        if (!mine) break;
+        const now = Date.now();
         if (m.ev === "hit") {
           const to = String(m.to || "");
-          if (room.has(to)) {
-            sendTo(to, { t: "fEvt", ev: "hit", from: me, dmg: Number(m.dmg) || 0 });
-          }
+          const tv = room.get(to);
+          if (!tv || tv.dead || mine.dead || to === me) break;
+          tv.lastHit = { by: me, t: now, head: !!m.head };
+          sendTo(to, { t: "fEvt", ev: "hit", from: me, dmg: Number(m.dmg) || 0 });
         } else if (m.ev === "died") {
-          const by = String(m.by || "");
-          const v = room.get(me);
-
-          if (v) {
-            v.pos = null;
-            v.sent = null;
-          }
-
-          if (by && by !== me && room.has(by)) {
-            const kv = room.get(by);
+          if (mine.dead) break;
+          mine.dead = true;
+          mine.deadAt = now;
+          mine.pos = null;
+          mine.sent = null;
+          const lh = mine.lastHit;
+          mine.lastHit = null;
+          room.forEach((x, n) => {
+            if (n !== me) sendTo(n, { t: "fEvt", ev: "died", from: me, fx: Number(m.fx) || 0 });
+          });
+          if (lh && now - lh.t < 5000 && room.has(lh.by) && lh.by !== me) {
+            const kv = room.get(lh.by);
             kv.kills++;
-
-            room.forEach((x, n) => {
-              sendTo(n, {
-                t: "fKill",
-                n: by,
-                v: me,
-                k: kv.kills
-              });
-            });
+            const pts = lh.head ? 20 : 15;
+            sendTo(lh.by, { t: "fKill", k: kv.kills, pts, total: addScore(lh.by, pts) });
           }
-
+        } else if (m.ev === "pad" && !mine.dead) {
           room.forEach((x, n) => {
-            if (n !== me) {
-              sendTo(n, { t: "fEvt", ev: "died", from: me, fx: Number(m.fx) || 0 });
-            }
+            if (n !== me) sendTo(n, { t: "fEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z });
           });
-        } else if (m.ev === "pad") {
-          room.forEach((x, n) => {
-            if (n !== me) {
-              sendTo(n, { t: "fEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z });
-            }
-          });
-        } else if (m.ev === "shot") {
-          const a = room.get(me) && room.get(me).pos;
+        } else if (m.ev === "shot" && !mine.dead) {
+          const a = mine.pos;
           room.forEach((x, n) => {
             if (n === me) return;
             if (a && x.pos) {
