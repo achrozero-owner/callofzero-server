@@ -1,4 +1,3 @@
-
 const http = require("http");
 const https = require("https");
 const fs = require("fs");
@@ -29,6 +28,88 @@ const friends = new Map();
 const friendReqs = new Map();
 const bans = new Map();
 const queue = [];
+
+const GUNS = [
+  { rate: 0.30, maxDmg: 150, range: 50 },
+  { rate: 0.90, maxDmg: 220, range: 450 },
+  { rate: 0.90, maxDmg: 220, range: 450 },
+  { rate: 0.07, maxDmg: 45, range: 120 }
+];
+const MAX_SPEED = 24;
+const MAX_VSPEED = 38;
+const lowSet = new Set();
+const LOW_FILE = path.join(DATA_DIR, "lowtex.json");
+
+function loadLow() {
+  try {
+    JSON.parse(fs.readFileSync(LOW_FILE, "utf8")).forEach((n) => lowSet.add(n));
+  } catch (e) {}
+}
+
+function saveLow() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(LOW_FILE, JSON.stringify(Array.from(lowSet)));
+  } catch (e) {}
+}
+
+loadLow();
+
+function moveOk(prev, d, now) {
+  if (!prev) return true;
+  const dt = Math.max(0.05, (now - prev.t) / 1000);
+  const dx = d.x - prev.x;
+  const dz = d.z - prev.z;
+  if (Math.sqrt(dx * dx + dz * dz) / dt > MAX_SPEED) return false;
+  if (Math.abs((d.f || 0) - (prev.f || 0)) / dt > MAX_VSPEED) return false;
+  return true;
+}
+
+function hitOk(a, t, dmg, now) {
+  if (!a || !a.pos || !t || !t.pos) return false;
+  const gun = Math.max(0, Math.min(3, Number(a.pos.gn) || 0));
+  const G = GUNS[gun];
+  if (!(dmg > 0) || dmg > G.maxDmg) return false;
+  if (now - (a.lastHitAt || 0) < G.rate * 700) return false;
+  const dx = t.pos.x - a.pos.x;
+  const dz = t.pos.z - a.pos.z;
+  const dist = Math.sqrt(dx * dx + dz * dz);
+  if (dist > G.range + 8) return false;
+  if (Math.abs((t.pos.f || 0) - (a.pos.f || 0)) > 45) return false;
+  if (dist > 4) {
+    let diff = Math.atan2(dx, dz) - (a.pos.yw || 0);
+    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+    if (Math.abs(diff) > 0.9) return false;
+  }
+  a.lastHitAt = now;
+  return true;
+}
+
+function addScore(name, pts) {
+  const real = known.get(name.toLowerCase()) || name;
+  scores.set(real, (scores.get(real) || 0) + pts);
+  saveScores();
+  return scores.get(real);
+}
+
+function leaderboardList() {
+  const arr = [];
+  scores.forEach((v, k) => arr.push({ n: k, s: v }));
+  arr.sort((a, b) => b.s - a.s || a.n.localeCompare(b.n));
+  return arr;
+}
+
+function settleMatch(r) {
+  if (r.paid || !r.res || !r.host || !r.guest) return;
+  const ra = r.res[r.host];
+  const rb = r.res[r.guest];
+  let winner = "";
+  if (ra === true && rb !== true) winner = r.host;
+  else if (rb === true && ra !== true) winner = r.guest;
+  if (!winner) return;
+  r.paid = true;
+  sendTo(winner, { t: "scoreAdd", pts: 30, total: addScore(winner, 30), win: true });
+}
 
 const FFA_MAX = 12;
 const ffa = [new Map(), new Map()];
@@ -134,24 +215,6 @@ function saveScores() {
       console.log("score save failed", e.message);
     }
   }, 2000);
-}
-
-function addScore(name, pts) {
-  const real = known.get(name.toLowerCase()) || name;
-  scores.set(real, (scores.get(real) || 0) + pts);
-  saveScores();
-  return scores.get(real);
-}
-
-function leaderboardList() {
-  const arr = [];
-  scores.forEach((v, k) => arr.push({ n: k, s: v }));
-  arr.sort((a, b) => b.s - a.s || a.n.localeCompare(b.n));
-  return arr.slice(0, 50).map((x, i) => ({
-    r: i + 1,
-    n: x.n,
-    s: x.s
-  }));
 }
 
 function saveBans() {
@@ -315,7 +378,16 @@ function tryMatch() {
     }
     leave(a);
     leave(b);
-    rooms.set(a, { host: a, guest: b, guestReady: true, queue: true });
+    const r = {
+      host: a,
+      guest: b,
+      guestReady: true,
+      queue: true,
+      startAt: Date.now(),
+      paid: false,
+      res: null
+    };
+    rooms.set(a, r);
     pa.room = a;
     pb.room = a;
     pa.inGame = true;
@@ -395,6 +467,8 @@ function tourDeath(name, fx) {
   if (!mt || !mt.alive.has(name)) return;
   mt.alive.delete(name);
   mt.pos.delete(name);
+  mt.mv.delete(name);
+  mt.hitAt.delete(name);
   mt.specs.add(name);
   tourSend(mt, { t: "tEvt", ev: "died", from: name, fx: fx || 0 }, name);
   tourEndCheck();
@@ -418,9 +492,18 @@ setInterval(() => {
 
 wss.on("connection", (ws) => {
   let me = null;
+  let tokens = 120;
+  let lastT = Date.now();
+
   if (ws._socket && ws._socket.setNoDelay) ws._socket.setNoDelay(true);
 
   ws.on("message", (raw) => {
+    const nowT = Date.now();
+    tokens = Math.min(120, tokens + (nowT - lastT) * 0.08);
+    lastT = nowT;
+    if (tokens < 1) return;
+    tokens -= 1;
+
     let m;
     try {
       m = JSON.parse(raw.toString());
@@ -484,7 +567,8 @@ wss.on("connection", (ws) => {
         t: "loggedIn",
         name,
         isMod: isMod(name),
-        tourShow: tour.isPublic || isMod(name)
+        tourShow: tour.isPublic || isMod(name),
+        lowtex: lowSet.has(name.toLowerCase())
       });
       pushFriends(name);
       notifyFriends(name);
@@ -666,9 +750,27 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "Opponent is not ready" });
           break;
         }
+        r.startAt = Date.now();
+        r.paid = false;
+        r.res = null;
         const s = { t: "start", host: r.host, guest: r.guest };
         sendTo(r.host, s);
         sendTo(r.guest, s);
+        break;
+      }
+
+      case "matchResult": {
+        const r = p.room ? rooms.get(p.room) : null;
+        if (!r || !r.guest || !r.startAt || r.paid) break;
+        if (Date.now() - r.startAt < 20000) break;
+        r.res = r.res || {};
+        r.res[me] = !!m.won;
+        const other = r.host === me ? r.guest : r.host;
+        if (r.res[other] === undefined) {
+          setTimeout(() => settleMatch(r), 6000);
+        } else {
+          settleMatch(r);
+        }
         break;
       }
 
@@ -726,7 +828,14 @@ wss.on("connection", (ws) => {
       }
 
       case "lbGet": {
-        send(ws, { t: "lb", list: leaderboardList() });
+        const list = leaderboardList();
+        const real = known.get(me.toLowerCase()) || me;
+        const idx = list.findIndex((x) => x.n === real);
+        send(ws, {
+          t: "lb",
+          list: list.slice(0, 20),
+          me: { r: idx >= 0 ? idx + 1 : list.length + 1, n: real, s: scores.get(real) || 0 }
+        });
         break;
       }
 
@@ -766,7 +875,16 @@ wss.on("connection", (ws) => {
         }
         removeFromQueue(me);
         const others = Array.from(ffa[mp].keys());
-        ffa[mp].set(me, { pos: null, sent: null, kills: 0, dead: false, deadAt: 0, lastHit: null });
+        ffa[mp].set(me, {
+          pos: null,
+          sent: null,
+          kills: 0,
+          dead: false,
+          deadAt: 0,
+          lastHit: null,
+          mv: null,
+          lastHitAt: 0
+        });
         p.ffa = mp;
         p.inGame = true;
         send(ws, { t: "ffaJoined", map: mp, names: others });
@@ -778,13 +896,17 @@ wss.on("connection", (ws) => {
         if (p.ffa < 0 || !m.d) break;
         const v = ffa[p.ffa].get(me);
         if (!v) break;
+        const now = Date.now();
         if (v.dead) {
-          if (Date.now() - v.deadAt < 4000) break;
+          if (now - v.deadAt < 4000) break;
           v.dead = false;
+          v.mv = null;
           ffa[p.ffa].forEach((x, n) => {
             if (n !== me) sendTo(n, { t: "fEvt", ev: "spawn", from: me });
           });
         }
+        if (!moveOk(v.mv, m.d, now)) break;
+        v.mv = { x: m.d.x, z: m.d.z, f: m.d.f, t: now };
         v.pos = m.d;
         p.active = true;
         break;
@@ -796,18 +918,27 @@ wss.on("connection", (ws) => {
         const mine = room.get(me);
         if (!mine) break;
         const now = Date.now();
+
         if (m.ev === "hit") {
           const to = String(m.to || "");
           const tv = room.get(to);
           if (!tv || tv.dead || mine.dead || to === me) break;
-          tv.lastHit = { by: me, t: now, head: !!m.head };
-          sendTo(to, { t: "fEvt", ev: "hit", from: me, dmg: Number(m.dmg) || 0 });
+          const dmg = Number(m.dmg) || 0;
+          if (!hitOk(mine, tv, dmg, now)) break;
+          tv.lastHit = {
+            by: me,
+            t: now,
+            head: !!m.head,
+            gun: Number(mine.pos.gn) || 0
+          };
+          sendTo(to, { t: "fEvt", ev: "hit", from: me, dmg });
         } else if (m.ev === "died") {
           if (mine.dead) break;
           mine.dead = true;
           mine.deadAt = now;
           mine.pos = null;
           mine.sent = null;
+          mine.mv = null;
           const lh = mine.lastHit;
           mine.lastHit = null;
           room.forEach((x, n) => {
@@ -817,13 +948,35 @@ wss.on("connection", (ws) => {
             const kv = room.get(lh.by);
             kv.kills++;
             const pts = lh.head ? 20 : 15;
-            sendTo(lh.by, { t: "fKill", k: kv.kills, pts, total: addScore(lh.by, pts) });
+            sendTo(lh.by, {
+              t: "fKill",
+              k: kv.kills,
+              pts,
+              gun: lh.gun,
+              total: addScore(lh.by, pts)
+            });
           }
         } else if (m.ev === "pad" && !mine.dead) {
           room.forEach((x, n) => {
             if (n !== me) sendTo(n, { t: "fEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z });
           });
         } else if (m.ev === "shot" && !mine.dead) {
+          if (Number(m.g) === 9) {
+            const a = mine.pos;
+            room.forEach((x, n) => {
+              if (n === me) return;
+              if (a && x.pos) {
+                const dx = a.x - x.pos.x;
+                const dz = a.z - x.pos.z;
+                if (dx * dx + dz * dz > 4900) return;
+              }
+              sendTo(n, { t: "fEvt", ev: "shot", from: me, g: 9 });
+            });
+            break;
+          }
+          const gun = Math.max(0, Math.min(3, Number(m.g) || 0));
+          if (now - (mine.lastShot || 0) < GUNS[gun].rate * 600) break;
+          mine.lastShot = now;
           const a = mine.pos;
           room.forEach((x, n) => {
             if (n === me) return;
@@ -832,7 +985,7 @@ wss.on("connection", (ws) => {
               const dz = a.z - x.pos.z;
               if (dx * dx + dz * dz > 4900) return;
             }
-            sendTo(n, { t: "fEvt", ev: "shot", from: me, g: Number(m.g) || 0 });
+            sendTo(n, { t: "fEvt", ev: "shot", from: me, g: gun });
           });
         }
         break;
@@ -984,6 +1137,21 @@ wss.on("connection", (ws) => {
         break;
       }
 
+      case "modLowTex": {
+        if (!isMod(me)) break;
+        const low = String(m.name || "").toLowerCase();
+        const real = known.get(low);
+        if (!real) {
+          send(ws, { t: "error", msg: "Account not found" });
+          break;
+        }
+        lowSet.add(low);
+        saveLow();
+        sendTo(real, { t: "lowtexGrant" });
+        send(ws, { t: "modOk", msg: "LowTex sent to " + real });
+        break;
+      }
+
       case "tourToggle": {
         if (!isMod(me)) break;
         tour.isPublic = !!m.on;
@@ -1061,7 +1229,9 @@ wss.on("connection", (ws) => {
           names: new Set(list),
           alive: new Set(list),
           specs: new Set(specs),
-          pos: new Map()
+          pos: new Map(),
+          mv: new Map(),
+          hitAt: new Map()
         };
         tour.started = true;
         list.forEach((n, i) => {
@@ -1095,8 +1265,11 @@ wss.on("connection", (ws) => {
 
       case "tPos": {
         const mt = tour.match;
-        if (mt && mt.alive.has(me) && m.d) mt.pos.set(me, m.d);
-        p.active = true;
+        if (!mt || !mt.alive.has(me) || !m.d) break;
+        const now = Date.now();
+        if (!moveOk(mt.mv.get(me), m.d, now)) break;
+        mt.mv.set(me, { x: m.d.x, z: m.d.z, f: m.d.f, t: now });
+        mt.pos.set(me, m.d);
         break;
       }
 
@@ -1105,9 +1278,12 @@ wss.on("connection", (ws) => {
         if (!mt || !mt.alive.has(me)) break;
         if (m.ev === "hit") {
           const to = String(m.to || "");
-          if (mt.alive.has(to)) {
-            sendTo(to, { t: "tEvt", ev: "hit", from: me, dmg: Number(m.dmg) || 0 });
-          }
+          if (!mt.alive.has(to) || to === me) break;
+          const A = { pos: mt.pos.get(me), lastHitAt: mt.hitAt.get(me) || 0 };
+          const dmg = Number(m.dmg) || 0;
+          if (!hitOk(A, { pos: mt.pos.get(to) }, dmg, Date.now())) break;
+          mt.hitAt.set(me, A.lastHitAt);
+          sendTo(to, { t: "tEvt", ev: "hit", from: me, dmg });
         } else if (m.ev === "died") {
           tourDeath(me, Number(m.fx) || 0);
         } else if (m.ev === "pad") {
