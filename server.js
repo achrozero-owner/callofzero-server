@@ -108,7 +108,7 @@ function settleMatch(r) {
   else if (rb === true && ra !== true) winner = r.guest;
   if (!winner) return;
   r.paid = true;
-  sendTo(winner, { t: "scoreAdd", pts: 30, total: addScore(winner, 30), win: true });
+  sendTo(winner, { t: "scoreAdd", pts: 50, total: addScore(winner, 50), win: true });
 }
 
 const FFA_MAX = 12;
@@ -767,7 +767,7 @@ wss.on("connection", (ws) => {
         r.res[me] = !!m.won;
         const other = r.host === me ? r.guest : r.host;
         if (r.res[other] === undefined) {
-          setTimeout(() => settleMatch(r), 6000);
+          setTimeout(() => settleMatch(r), 2500);
         } else {
           settleMatch(r);
         }
@@ -959,6 +959,10 @@ wss.on("connection", (ws) => {
         } else if (m.ev === "pad" && !mine.dead) {
           room.forEach((x, n) => {
             if (n !== me) sendTo(n, { t: "fEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z });
+          });
+        } else if (m.ev === "smoke" && !mine.dead) {
+          room.forEach((x, n) => {
+            if (n !== me) sendTo(n, { t: "fEvt", ev: "smoke", from: me, x: m.x, y: m.y, z: m.z });
           });
         } else if (m.ev === "shot" && !mine.dead) {
           if (Number(m.g) === 9) {
@@ -1288,6 +1292,8 @@ wss.on("connection", (ws) => {
           tourDeath(me, Number(m.fx) || 0);
         } else if (m.ev === "pad") {
           tourSend(mt, { t: "tEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z }, me);
+        } else if (m.ev === "smoke") {
+          tourSend(mt, { t: "tEvt", ev: "smoke", from: me, x: m.x, y: m.y, z: m.z }, me);
         } else if (m.ev === "shot") {
           const a = mt.pos.get(me);
           const msg = { t: "tEvt", ev: "shot", from: me, g: Number(m.g) || 0 };
