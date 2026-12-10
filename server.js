@@ -35,6 +35,7 @@ const GUNS = [
   { rate: 0.90, maxDmg: 220, range: 450 },
   { rate: 0.07, maxDmg: 45, range: 120 }
 ];
+
 const MAX_SPEED = 24;
 const MAX_VSPEED = 38;
 const lowSet = new Set();
@@ -449,13 +450,24 @@ function tourSend(mt, obj, except) {
 function tourEndCheck() {
   const mt = tour.match;
   if (!mt || mt.alive.size > 1) return;
+
   const winner = mt.alive.size === 1 ? Array.from(mt.alive)[0] : "";
   const all = new Set([...mt.names, ...mt.specs]);
+
   all.forEach((n) => {
     sendTo(n, { t: "tOver", winner });
     const q = players.get(n);
     if (q) q.inGame = false;
   });
+
+  if (winner) {
+    players.forEach((q) => send(q.ws, {
+      t: "announce",
+      text: "Tournament winner: " + winner,
+      by: "Tournament"
+    }));
+  }
+
   tour.match = null;
   tour.started = false;
   tour.ready.clear();
