@@ -300,6 +300,196 @@ loadSocial();
 loadBans();
 loadScores();
 
+const guard = (() => {
+const fs = require("fs");
+const path = require("path");
+const https = require("https");
+
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
+const ID_FILE = path.join(DATA_DIR, "idmap.json");
+const UBAN_FILE = path.join(DATA_DIR, "uidbans.json");
+const API_KEY = process.env.FIREBASE_API_KEY || "";
+const MIN_VERSION = Number(process.env.MIN_VERSION || 0);
+const SIGS = (process.env.APK_SIGS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+
+const GUNS = [
+  { rate: 0.30, maxDmg: 150, range: 50 },
+  { rate: 0.90, maxDmg: 220, range: 450 },
+  { rate: 0.90, maxDmg: 220, range: 450 },
+  { rate: 0.07, maxDmg: 45, range: 120 }
+];
+const MAX_SPEED = 24;
+const MAX_VSPEED = 38;
+
+const nameToUid = new Map();
+const uidToName = new Map();
+const uidBans = new Map();
+
+function load() {
+  try {
+    const o = JSON.parse(fs.readFileSync(ID_FILE, "utf8"));
+    Object.keys(o).forEach((k) => { nameToUid.set(k, o[k]); uidToName.set(o[k], k); });
+  } catch (e) {}
+  try {
+    const o = JSON.parse(fs.readFileSync(UBAN_FILE, "utf8"));
+    Object.keys(o).forEach((k) => uidBans.set(k, o[k]));
+  } catch (e) {}
+}
+
+function save(file, map) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const o = {};
+    map.forEach((v, k) => { o[k] = v; });
+    fs.writeFileSync(file, JSON.stringify(o));
+  } catch (e) {}
+}
+load();
+
+function verifyToken(tok, cb) {
+  let done = false;
+  const fin = (v) => { if (!done) { done = true; cb(v); } };
+  if (!API_KEY || !tok) { fin(null); return; }
+  const data = JSON.stringify({ idToken: tok });
+  const req = https.request({
+    hostname: "identitytoolkit.googleapis.com",
+    path: "/v1/accounts:lookup?key=" + encodeURIComponent(API_KEY),
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) }
+  }, (res) => {
+    let b = "";
+    res.on("data", (c) => (b += c));
+    res.on("end", () => {
+      try {
+        const j = JSON.parse(b);
+        fin(j.users && j.users[0] ? j.users[0].localId : null);
+      } catch (e) { fin(null); }
+    });
+  });
+  req.on("error", () => fin(null));
+  req.setTimeout(5000, () => { req.destroy(); fin(null); });
+  req.write(data);
+  req.end();
+}
+
+function bind(name, uid) {
+  const low = name.toLowerCase();
+  const pu = nameToUid.get(low);
+  const pn = uidToName.get(uid);
+  if (pu && pu !== uid) return "name-taken";
+  if (pn && pn !== low) return "uid-has-other-name";
+  nameToUid.set(low, uid);
+  uidToName.set(uid, low);
+  save(ID_FILE, nameToUid);
+  return "ok";
+}
+
+function banName(name, reason) {
+  const uid = nameToUid.get(String(name).toLowerCase());
+  if (uid) {
+    uidBans.set(uid, reason || "Banned");
+    save(UBAN_FILE, uidBans);
+  }
+}
+
+function unbanName(name) {
+  const uid = nameToUid.get(String(name).toLowerCase());
+  if (uid && uidBans.delete(uid)) save(UBAN_FILE, uidBans);
+}
+
+function checkLogin(m, name, cb) {
+  const v = Number(m.v) || 0;
+  if (MIN_VERSION && v < MIN_VERSION) { cb({ ok: false, msg: "Please update the game" }); return; }
+  let flags = Number(m.ig) || 0;
+  const sg = String(m.sg || "").toLowerCase();
+  if (SIGS.length && sg && SIGS.indexOf(sg) < 0) flags |= 64;
+  verifyToken(String(m.tok || ""), (uid) => {
+    if (!uid) { cb({ ok: true, verified: false, flags, trust: initTrust(false, flags) }); return; }
+    if (uidBans.has(uid)) { cb({ ok: false, banned: true, reason: uidBans.get(uid), msg: "Banned" }); return; }
+    if (bind(name, uid) !== "ok") { cb({ ok: false, msg: "Account name mismatch" }); return; }
+    cb({ ok: true, verified: true, flags, uid, trust: initTrust(true, flags) });
+  });
+}
+
+function initTrust(verified, flags) {
+  let t = 100;
+  if (!verified) t -= 30;
+  if (flags & (1 | 2 | 64)) t -= 40;
+  return t;
+}
+
+function trusted(p) {
+  return !!(p && p.verified && p.trust >= 50);
+}
+
+function penalize(p, n) {
+  p.trust = Math.max(0, (p.trust === undefined ? 100 : p.trust) - n);
+}
+
+function moveOk(prev, d, now) {
+  if (!prev) return true;
+  const dt = Math.max(0.05, (now - prev.t) / 1000);
+  const dx = d.x - prev.x;
+  const dz = d.z - prev.z;
+  if (Math.sqrt(dx * dx + dz * dz) / dt > MAX_SPEED) return false;
+  const df = d.f !== undefined ? Number(d.f) : Number(d.feet || 0);
+  const pf = prev.f !== undefined ? Number(prev.f) : Number(prev.feet || 0);
+  if (Math.abs(df - pf) / dt > MAX_VSPEED) return false;
+  return true;
+}
+
+function hitOk(a, t, dmg, now) {
+  if (!a || !a.pos || !t || !t.pos) return false;
+  const gun = Math.max(0, Math.min(3, Number(a.pos.gn !== undefined ? a.pos.gn : a.pos.gun) || 0));
+  const G = GUNS[gun];
+  if (!(dmg > 0) || dmg > G.maxDmg) return false;
+  if (now - (a.lastHitAt || 0) < G.rate * 700) return false;
+  const dx = t.pos.x - a.pos.x;
+  const dz = t.pos.z - a.pos.z;
+  const dist = Math.sqrt(dx * dx + dz * dz);
+  if (dist > G.range + 8) return false;
+  if (Math.abs((t.pos.f || t.pos.feet || 0) - (a.pos.f || a.pos.feet || 0)) > 45) return false;
+  let diff = 0;
+  if (dist > 4) {
+    diff = Math.atan2(dx, dz) - (a.pos.yw !== undefined ? a.pos.yw : (a.pos.yaw || 0));
+    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+    if (Math.abs(diff) > 0.9) return false;
+  }
+  if (dist > 10 && Math.abs(diff) < 0.012) a.perfect = (a.perfect || 0) + 1;
+  else a.perfect = 0;
+  if (a.perfect >= 12 && a.owner) { penalize(a.owner, 25); a.perfect = 0; }
+  a.lastHitAt = now;
+  return true;
+}
+
+function relayOk(p, other, data, now) {
+  if (!data || typeof data !== "object") return false;
+  if (data.k === "pos") {
+    const d = { x: Number(data.x), z: Number(data.z), f: Number(data.feet) || 0 };
+    if (!isFinite(d.x) || !isFinite(d.z)) return false;
+    if (!moveOk(p.mv, d, now)) return false;
+    p.mv = { x: d.x, z: d.z, f: d.f, t: now };
+    p.lastPos = { x: d.x, z: d.z, f: d.f, yw: Number(data.yaw) || 0, gn: Number(data.gun) || 0 };
+    return true;
+  }
+  if (data.k === "hit") {
+    const A = { pos: p.lastPos, lastHitAt: p.lastHitAt || 0, owner: p, perfect: p.perfect || 0 };
+    const ok = hitOk(A, { pos: other && other.lastPos }, Number(data.dmg) || 0, now);
+    p.lastHitAt = A.lastHitAt;
+    p.perfect = A.perfect;
+    return ok;
+  }
+  return true;
+}
+
+function sanitizeName(s) {
+  return String(s || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 16);
+}
+
+return { checkLogin, banName, unbanName, trusted, moveOk, hitOk, relayOk, sanitizeName };
+
+})();
+
 function fetchText(url, cb) {
   https.get(url, (res) => {
     let data = "";
@@ -651,6 +841,10 @@ wss.on("connection", (ws) => {
     ws._socket.setNoDelay(true);
   }
 
+  ws.on("error", (err) => {
+    console.log("WebSocket error:", err.message);
+  });
+
   ws.on("message", (raw) => {
     const nowT = Date.now();
 
@@ -668,6 +862,8 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    if (!m || typeof m !== "object" || Array.isArray(m)) return;
+
     if (m.t === "ping") {
       if (me) {
         const pp = players.get(me);
@@ -679,14 +875,24 @@ wss.on("connection", (ws) => {
     }
 
     if (m.t === "login") {
-      let name = String(m.name || "")
-        .replace(/[^A-Za-z0-9_]/g, "")
-        .slice(0, 16);
+      let name = guard.sanitizeName(m.name);
 
       if (name.length < 3) {
         send(ws, { t: "error", msg: "Bad username" });
         return;
       }
+
+      guard.checkLogin(m, name, (res) => {
+        if (res.banned) {
+          send(ws, { t: "banned", reason: res.reason });
+          setTimeout(() => { try { ws.close(); } catch (e) {} }, 400);
+          return;
+        }
+        if (!res.ok) {
+          send(ws, { t: "error", msg: res.msg });
+          setTimeout(() => { try { ws.close(); } catch (e) {} }, 400);
+          return;
+        }
 
       const lower = name.toLowerCase();
       const ban = bans.get(lower);
@@ -721,6 +927,8 @@ wss.on("connection", (ws) => {
       players.set(name, {
         ws,
         name,
+        verified: res.verified,
+        trust: res.trust,
         room: null,
         busy: false,
         inGame: false,
@@ -754,6 +962,8 @@ wss.on("connection", (ws) => {
 
       send(ws, tourPayload());
       send(ws, { t: "ghist", list: gHist });
+      return;
+      });
       return;
     }
 
@@ -1005,6 +1215,7 @@ wss.on("connection", (ws) => {
       }
 
       case "matchResult": {
+        if (!guard.trusted(p)) break;
         const r = p.room ? rooms.get(p.room) : null;
 
         if (!r || !r.guest || !r.startAt || r.paid) break;
@@ -1038,6 +1249,7 @@ wss.on("connection", (ws) => {
         if (!r) break;
 
         const other = r.host === me ? r.guest : r.host;
+        if (other && !guard.relayOk(p, players.get(other), m.data, Date.now())) break;
         if (other) sendTo(other, { t: "relay", data: m.data });
         break;
       }
@@ -1116,6 +1328,7 @@ wss.on("connection", (ws) => {
       }
 
       case "killScore": {
+        if (!guard.trusted(p)) break;
         const victim = String(m.victim || "");
         const kid = String(m.killId || "");
         const tp = players.get(victim);
@@ -1220,7 +1433,7 @@ wss.on("connection", (ws) => {
           });
         }
 
-        if (!moveOk(v.mv, m.d, now)) break;
+        if (!guard.moveOk(v.mv, m.d, now)) break;
 
         v.mv = {
           x: m.d.x,
@@ -1251,7 +1464,7 @@ wss.on("connection", (ws) => {
           if (!tv || tv.dead || mine.dead || to === me) break;
 
           const dmg = Number(m.dmg) || 0;
-          if (!hitOk(mine, tv, dmg, now)) break;
+          if (!guard.hitOk(mine, tv, dmg, now)) break;
 
           tv.lastHit = {
             by: me,
@@ -1296,13 +1509,15 @@ wss.on("connection", (ws) => {
 
             const pts = lh.head ? 20 : 15;
 
-            sendTo(lh.by, {
-              t: "fKill",
-              k: kv.kills,
-              pts,
-              gun: lh.gun,
-              total: addScore(lh.by, pts)
-            });
+            if (guard.trusted(players.get(lh.by))) {
+              sendTo(lh.by, {
+                t: "fKill",
+                k: kv.kills,
+                pts,
+                gun: lh.gun,
+                total: addScore(lh.by, pts)
+              });
+            }
           }
         } else if (m.ev === "pad" && !mine.dead) {
           room.forEach((x, n) => {
@@ -1542,6 +1757,7 @@ wss.on("connection", (ws) => {
           by: me,
           at: Date.now()
         });
+        guard.banName(real, reason);
 
         saveBans();
 
@@ -1571,6 +1787,7 @@ wss.on("connection", (ws) => {
         const low = String(m.name || "").toLowerCase();
 
         if (bans.delete(low)) {
+          guard.unbanName(known.get(low) || low);
           saveBans();
 
           send(ws, {
@@ -1656,6 +1873,10 @@ wss.on("connection", (ws) => {
       }
 
       case "tourJoin": {
+        if (!guard.trusted(p)) {
+          send(ws, { t: "error", msg: "Account not verified" });
+          break;
+        }
         const slot = Number(m.slot);
 
         if (tour.match) {
@@ -1832,7 +2053,7 @@ wss.on("connection", (ws) => {
 
         const now = Date.now();
 
-        if (!moveOk(mt.mv.get(me), m.d, now)) break;
+        if (!guard.moveOk(mt.mv.get(me), m.d, now)) break;
 
         mt.mv.set(me, {
           x: m.d.x,
@@ -1857,12 +2078,13 @@ wss.on("connection", (ws) => {
 
           const A = {
             pos: mt.pos.get(me),
-            lastHitAt: mt.hitAt.get(me) || 0
+            lastHitAt: mt.hitAt.get(me) || 0,
+            owner: p
           };
 
           const dmg = Number(m.dmg) || 0;
 
-          if (!hitOk(
+          if (!guard.hitOk(
             A,
             { pos: mt.pos.get(to) },
             dmg,
