@@ -72,16 +72,20 @@ function hitOk(a, t, dmg, now) {
   const G = GUNS[gun];
   if (!(dmg > 0) || dmg > G.maxDmg) return false;
   if (now - (a.lastHitAt || 0) < G.rate * 700) return false;
+
   const dx = t.pos.x - a.pos.x;
   const dz = t.pos.z - a.pos.z;
   const dist = Math.sqrt(dx * dx + dz * dz);
+
   if (dist > G.range + 8) return false;
   if (Math.abs((t.pos.f || 0) - (a.pos.f || 0)) > 45) return false;
+
   if (dist > 4) {
     let diff = Math.atan2(dx, dz) - (a.pos.yw || 0);
     diff = Math.atan2(Math.sin(diff), Math.cos(diff));
     if (Math.abs(diff) > 0.9) return false;
   }
+
   a.lastHitAt = now;
   return true;
 }
@@ -102,14 +106,23 @@ function leaderboardList() {
 
 function settleMatch(r) {
   if (r.paid || !r.res || !r.host || !r.guest) return;
+
   const ra = r.res[r.host];
   const rb = r.res[r.guest];
   let winner = "";
+
   if (ra === true && rb !== true) winner = r.host;
   else if (rb === true && ra !== true) winner = r.guest;
+
   if (!winner) return;
+
   r.paid = true;
-  sendTo(winner, { t: "scoreAdd", pts: 50, total: addScore(winner, 50), win: true });
+  sendTo(winner, {
+    t: "scoreAdd",
+    pts: 50,
+    total: addScore(winner, 50),
+    win: true
+  });
 }
 
 const FFA_MAX = 12;
@@ -126,6 +139,7 @@ function ffaLeave(name) {
       ffa[m].forEach((v, n) => sendTo(n, { t: "fOut", n: name }));
     }
   }
+
   const p = players.get(name);
   if (p) {
     p.ffa = -1;
@@ -137,7 +151,9 @@ setInterval(() => {
   for (let m = 0; m < 2; m++) {
     const room = ffa[m];
     if (room.size < 2) continue;
+
     const arr = [];
+
     room.forEach((v, n) => {
       if (!v.dead && v.pos && v.pos !== v.sent) {
         v.sent = v.pos;
@@ -145,8 +161,11 @@ setInterval(() => {
         arr.push(v.pos);
       }
     });
+
     if (arr.length === 0) continue;
+
     const msg = JSON.stringify({ t: "fSnap", p: arr });
+
     room.forEach((v, n) => {
       const q = players.get(n);
       if (q && q.ws.readyState === 1) q.ws.send(msg);
@@ -156,6 +175,7 @@ setInterval(() => {
 
 setInterval(() => {
   const now = Date.now();
+
   players.forEach((p) => {
     if (p.active && now - p.last > 12000) {
       try {
@@ -179,9 +199,16 @@ const tour = {
 function loadSocial() {
   try {
     const raw = JSON.parse(fs.readFileSync(SOCIAL_FILE, "utf8"));
+
     (raw.known || []).forEach((n) => known.set(n.toLowerCase(), n));
-    Object.keys(raw.friends || {}).forEach((k) => friends.set(k, new Set(raw.friends[k])));
-    Object.keys(raw.reqs || {}).forEach((k) => friendReqs.set(k, new Set(raw.reqs[k])));
+
+    Object.keys(raw.friends || {}).forEach((k) =>
+      friends.set(k, new Set(raw.friends[k]))
+    );
+
+    Object.keys(raw.reqs || {}).forEach((k) =>
+      friendReqs.set(k, new Set(raw.reqs[k]))
+    );
   } catch (e) {}
 }
 
@@ -203,14 +230,18 @@ let scoreTimer = null;
 
 function saveScores() {
   if (scoreTimer) return;
+
   scoreTimer = setTimeout(() => {
     scoreTimer = null;
+
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
+
       const o = {};
       scores.forEach((v, k) => {
         o[k] = v;
       });
+
       fs.writeFileSync(SCORE_FILE, JSON.stringify(o));
     } catch (e) {
       console.log("score save failed", e.message);
@@ -221,10 +252,12 @@ function saveScores() {
 function saveBans() {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
+
     const o = {};
     bans.forEach((v, k) => {
       o[k] = v;
     });
+
     fs.writeFileSync(BAN_FILE, JSON.stringify(o));
   } catch (e) {
     console.log("ban save failed", e.message);
@@ -235,17 +268,27 @@ let saveTimer = null;
 
 function saveSocial() {
   if (saveTimer) return;
+
   saveTimer = setTimeout(() => {
     saveTimer = null;
+
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
-      const out = { known: Array.from(known.values()), friends: {}, reqs: {} };
+
+      const out = {
+        known: Array.from(known.values()),
+        friends: {},
+        reqs: {}
+      };
+
       friends.forEach((v, k) => {
         out.friends[k] = Array.from(v);
       });
+
       friendReqs.forEach((v, k) => {
         out.reqs[k] = Array.from(v);
       });
+
       fs.writeFileSync(SOCIAL_FILE, JSON.stringify(out));
     } catch (e) {
       console.log("save failed", e.message);
@@ -268,6 +311,7 @@ function fetchText(url, cb) {
 function refreshModerators() {
   fetchText(MODERATOR_URL + "?t=" + Date.now(), (txt) => {
     if (!txt) return;
+
     try {
       const obj = JSON.parse(txt.trim());
       const list = Array.isArray(obj.moderators) ? obj.moderators : [];
@@ -309,7 +353,12 @@ function friendList(name) {
     name: n,
     online: players.has(n)
   }));
-  list.sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.name.localeCompare(b.name));
+
+  list.sort((a, b) =>
+    (b.online ? 1 : 0) - (a.online ? 1 : 0) ||
+    a.name.localeCompare(b.name)
+  );
+
   return list;
 }
 
@@ -323,7 +372,12 @@ function notifyFriends(name) {
 }
 
 function roomState(r) {
-  return { t: "room", host: r.host, guest: r.guest || "", guestReady: r.guestReady };
+  return {
+    t: "room",
+    host: r.host,
+    guest: r.guest || "",
+    guestReady: r.guestReady
+  };
 }
 
 function broadcastRoom(r) {
@@ -340,21 +394,27 @@ function removeFromQueue(n) {
 function leave(name) {
   const p = players.get(name);
   if (!p) return;
+
   pending.delete(name);
+
   if (rooms.has(name)) {
     const r = rooms.get(name);
+
     if (r.guest) {
       sendTo(r.guest, { t: "roomClosed" });
       const gp = players.get(r.guest);
       if (gp) gp.room = null;
     }
+
     p.room = null;
     rooms.delete(name);
     return;
   }
+
   if (p.room) {
     const r = rooms.get(p.room);
     p.room = null;
+
     if (r && r.guest === name) {
       r.guest = null;
       r.guestReady = false;
@@ -367,18 +427,23 @@ function tryMatch() {
   while (queue.length >= 2) {
     const a = queue.shift();
     const b = queue.shift();
+
     const pa = players.get(a);
     const pb = players.get(b);
+
     if (!pa) {
       queue.unshift(b);
       continue;
     }
+
     if (!pb) {
       queue.unshift(a);
       continue;
     }
+
     leave(a);
     leave(b);
+
     const r = {
       host: a,
       guest: b,
@@ -388,11 +453,13 @@ function tryMatch() {
       paid: false,
       res: null
     };
+
     rooms.set(a, r);
     pa.room = a;
     pb.room = a;
     pa.inGame = true;
     pb.inGame = true;
+
     const s = { t: "start", host: a, guest: b };
     send(pa.ws, s);
     send(pb.ws, s);
@@ -400,8 +467,15 @@ function tryMatch() {
 }
 
 function tourVisibleTo(p) {
-  return tour.isPublic || isMod(p.name) || tour.players.some((x) => x === p.name)
-    || tour.mods.some((x) => x === p.name);
+  return tour.isPublic ||
+    isMod(p.name) ||
+    tour.players.some((x) => x === p.name) ||
+    tour.mods.some((x) => x === p.name);
+}
+
+function tourMatchRunning() {
+  return !!tour.match &&
+    tour.match.matches.some((mt) => !mt.finished);
 }
 
 function tourPayload() {
@@ -411,12 +485,14 @@ function tourPayload() {
     players: tour.players,
     mods: tour.mods,
     ready: Array.from(tour.ready),
-    started: tour.started
+    started: tour.started,
+    matchRunning: tourMatchRunning()
   };
 }
 
 function broadcastTour() {
   const state = tourPayload();
+
   players.forEach((p) => {
     if (tourVisibleTo(p)) send(p.ws, state);
   });
@@ -424,7 +500,10 @@ function broadcastTour() {
 
 function broadcastTourVis() {
   players.forEach((p) => {
-    send(p.ws, { t: "tourVis", show: tour.isPublic || isMod(p.name) });
+    send(p.ws, {
+      t: "tourVis",
+      show: tour.isPublic || isMod(p.name)
+    });
   });
 }
 
@@ -432,9 +511,11 @@ function removeFromTour(name) {
   for (let i = 0; i < tour.players.length; i++) {
     if (tour.players[i] === name) tour.players[i] = null;
   }
+
   for (let i = 0; i < tour.mods.length; i++) {
     if (tour.mods[i] === name) tour.mods[i] = null;
   }
+
   tour.ready.delete(name);
 }
 
@@ -442,63 +523,122 @@ function tourSend(mt, obj, except) {
   mt.alive.forEach((n) => {
     if (n !== except) sendTo(n, obj);
   });
+
   mt.specs.forEach((n) => {
     if (n !== except) sendTo(n, obj);
   });
 }
 
-function tourEndCheck() {
-  const mt = tour.match;
-  if (!mt || mt.alive.size > 1) return;
+function getTourMatch(name) {
+  if (!tour.match) return null;
 
-  const winner = mt.alive.size === 1 ? Array.from(mt.alive)[0] : "";
-  const all = new Set([...mt.names, ...mt.specs]);
+  return tour.match.matches.find((mt) =>
+    !mt.finished && mt.alive.has(name)
+  ) || null;
+}
 
-  all.forEach((n) => {
+function tourEndCheck(mt) {
+  if (!mt || mt.finished || mt.alive.size > 1) return;
+
+  const winner = mt.alive.size === 1
+    ? Array.from(mt.alive)[0]
+    : "";
+
+  mt.finished = true;
+
+  mt.names.forEach((n) => {
     sendTo(n, { t: "tOver", winner });
+
     const q = players.get(n);
-    if (q) q.inGame = false;
+    if (q) {
+      q.inGame = false;
+      q.active = false;
+    }
   });
 
   if (winner) {
     players.forEach((q) => send(q.ws, {
       t: "announce",
-      text: "Tournament winner: " + winner,
+      text: "Tournament match winner: " + winner,
       by: "Tournament"
     }));
   }
 
-  tour.match = null;
-  tour.started = false;
-  tour.ready.clear();
+  if (!tourMatchRunning()) {
+    tour.match = null;
+    tour.started = false;
+    tour.ready.clear();
+  }
+
   broadcastTour();
 }
 
-function tourDeath(name, fx) {
-  const mt = tour.match;
+function tourDeath(mt, name, fx) {
   if (!mt || !mt.alive.has(name)) return;
+
   mt.alive.delete(name);
   mt.pos.delete(name);
   mt.mv.delete(name);
   mt.hitAt.delete(name);
   mt.specs.add(name);
-  tourSend(mt, { t: "tEvt", ev: "died", from: name, fx: fx || 0 }, name);
-  tourEndCheck();
+
+  tourSend(mt, {
+    t: "tEvt",
+    ev: "died",
+    from: name,
+    fx: fx || 0
+  }, name);
+
+  tourEndCheck(mt);
+}
+
+function tourSpectate(name, slot) {
+  if (!tour.match || !isMod(name)) return;
+
+  const mt = tour.match.matches.find((x) =>
+    !x.finished && x.slots.includes(slot)
+  );
+
+  if (!mt || mt.specs.has(name) || mt.names.has(name)) return;
+
+  mt.specs.add(name);
+
+  const p = players.get(name);
+  if (p) {
+    p.inGame = true;
+    p.active = false;
+  }
+
+  sendTo(name, {
+    t: "tourBegin",
+    players: Array.from(mt.names),
+    idx: -1,
+    role: "s"
+  });
+
+  broadcastTour();
 }
 
 setInterval(() => {
-  const mt = tour.match;
-  if (!mt || mt.pos.size === 0) return;
-  const arr = [];
-  mt.pos.forEach((d, n) => {
-    d.n = n;
-    arr.push(d);
-  });
-  const msg = JSON.stringify({ t: "tSnap", p: arr });
-  const recv = new Set([...mt.alive, ...mt.specs]);
-  recv.forEach((n) => {
-    const q = players.get(n);
-    if (q && q.ws.readyState === 1) q.ws.send(msg);
+  if (!tour.match) return;
+
+  tour.match.matches.forEach((mt) => {
+    if (mt.finished || mt.pos.size === 0) return;
+
+    const arr = [];
+
+    mt.pos.forEach((d, n) => {
+      d.n = n;
+      arr.push(d);
+    });
+
+    const msg = JSON.stringify({ t: "tSnap", p: arr });
+    const recv = new Set([...mt.alive, ...mt.specs]);
+
+    recv.forEach((n) => {
+      const q = players.get(n);
+      if (q && q.ws.readyState === 1) q.ws.send(msg);
+    });
   });
 }, 100);
 
@@ -507,16 +647,21 @@ wss.on("connection", (ws) => {
   let tokens = 120;
   let lastT = Date.now();
 
-  if (ws._socket && ws._socket.setNoDelay) ws._socket.setNoDelay(true);
+  if (ws._socket && ws._socket.setNoDelay) {
+    ws._socket.setNoDelay(true);
+  }
 
   ws.on("message", (raw) => {
     const nowT = Date.now();
+
     tokens = Math.min(120, tokens + (nowT - lastT) * 0.08);
     lastT = nowT;
+
     if (tokens < 1) return;
     tokens -= 1;
 
     let m;
+
     try {
       m = JSON.parse(raw.toString());
     } catch (e) {
@@ -528,39 +673,51 @@ wss.on("connection", (ws) => {
         const pp = players.get(me);
         if (pp) pp.last = Date.now();
       }
+
       send(ws, { t: "pong", n: m.n });
       return;
     }
 
     if (m.t === "login") {
-      let name = String(m.name || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 16);
+      let name = String(m.name || "")
+        .replace(/[^A-Za-z0-9_]/g, "")
+        .slice(0, 16);
+
       if (name.length < 3) {
         send(ws, { t: "error", msg: "Bad username" });
         return;
       }
+
       const lower = name.toLowerCase();
       const ban = bans.get(lower);
+
       if (ban) {
         send(ws, { t: "banned", reason: ban.reason });
+
         setTimeout(() => {
           try {
             ws.close();
           } catch (e) {}
         }, 400);
+
         return;
       }
+
       if (known.has(lower)) {
         name = known.get(lower);
       } else {
         known.set(lower, name);
         saveSocial();
       }
+
       const old = players.get(name);
+
       if (old && old.ws !== ws) {
         try {
           old.ws.close();
         } catch (e) {}
       }
+
       players.set(name, {
         ws,
         name,
@@ -574,7 +731,9 @@ wss.on("connection", (ws) => {
         lastChat: 0,
         lastScore: 0
       });
+
       me = name;
+
       send(ws, {
         t: "loggedIn",
         name,
@@ -582,18 +741,27 @@ wss.on("connection", (ws) => {
         tourShow: tour.isPublic || isMod(name),
         lowtex: lowSet.has(name.toLowerCase())
       });
+
       pushFriends(name);
       notifyFriends(name);
+
       const reqs = friendReqs.get(name);
-      if (reqs) reqs.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
+      if (reqs) {
+        reqs.forEach((f) =>
+          send(ws, { t: "friendReq", from: f, live: false })
+        );
+      }
+
       send(ws, tourPayload());
       send(ws, { t: "ghist", list: gHist });
       return;
     }
 
     if (!me) return;
+
     const p = players.get(me);
     if (!p || p.ws !== ws) return;
+
     p.last = Date.now();
 
     switch (m.t) {
@@ -613,14 +781,18 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "You are busy" });
           break;
         }
+
         const r0 = p.room ? rooms.get(p.room) : null;
+
         if (r0 && r0.guest) {
           send(ws, { t: "error", msg: "Leave your room first" });
           break;
         }
+
         leave(me);
         removeFromQueue(me);
         queue.push(me);
+
         send(ws, { t: "queued" });
         tryMatch();
         break;
@@ -634,20 +806,32 @@ wss.on("connection", (ws) => {
       case "matchEnd": {
         p.inGame = false;
         p.active = false;
+
         const r = p.room ? rooms.get(p.room) : null;
+
         if (r && r.queue) {
           rooms.delete(r.host);
+
           const a = players.get(r.host);
           const b = players.get(r.guest);
+
           if (a) a.room = null;
           if (b) b.room = null;
-          const empty = { t: "room", host: "", guest: "", guestReady: false };
+
+          const empty = {
+            t: "room",
+            host: "",
+            guest: "",
+            guestReady: false
+          };
+
           if (a) send(a.ws, empty);
           if (b) send(b.ws, empty);
         } else if (r && r.guest) {
           r.guestReady = false;
           broadcastRoom(r);
         }
+
         break;
       }
 
@@ -655,7 +839,14 @@ wss.on("connection", (ws) => {
         const q = String(m.q || "").trim().toLowerCase();
         const list = [];
         const real = known.get(q);
-        if (real && real !== me) list.push({ name: real, online: players.has(real) });
+
+        if (real && real !== me) {
+          list.push({
+            name: real,
+            online: players.has(real)
+          });
+        }
+
         send(ws, { t: "results", list });
         break;
       }
@@ -663,35 +854,54 @@ wss.on("connection", (ws) => {
       case "invite": {
         const target = String(m.to || "");
         const tp = players.get(target);
+
         if (!tp || target === me) {
           send(ws, { t: "error", msg: "Player offline" });
           break;
         }
+
         if (tp.busy) {
           send(ws, { t: "error", msg: "Player is on Busy Mode" });
           break;
         }
+
         if (tp.inGame || tp.room) {
           send(ws, { t: "error", msg: "Player is busy" });
           break;
         }
+
         const now = Date.now();
+
         if (now - p.lastInvite < INVITE_COOLDOWN) {
-          send(ws, { t: "error", msg: "Wait 3 seconds before inviting again" });
+          send(ws, {
+            t: "error",
+            msg: "Wait 3 seconds before inviting again"
+          });
           break;
         }
+
         if (p.room && p.room !== me) {
           send(ws, { t: "error", msg: "Leave your room first" });
           break;
         }
-        if (!rooms.has(me)) rooms.set(me, { host: me, guest: null, guestReady: false });
+
+        if (!rooms.has(me)) {
+          rooms.set(me, {
+            host: me,
+            guest: null,
+            guestReady: false
+          });
+        }
+
         if (rooms.get(me).guest) {
           send(ws, { t: "error", msg: "Room is full" });
           break;
         }
+
         p.lastInvite = now;
         p.room = me;
         pending.set(target, me);
+
         sendTo(target, { t: "invited", from: me });
         send(ws, { t: "info", msg: "Invite sent to " + target });
         break;
@@ -700,20 +910,26 @@ wss.on("connection", (ws) => {
       case "accept": {
         const host = pending.get(me);
         pending.delete(me);
+
         const r = host ? rooms.get(host) : null;
+
         if (!r || r.guest) {
           send(ws, { t: "error", msg: "Invite expired" });
           break;
         }
+
         if (p.inGame || p.busy) {
           send(ws, { t: "error", msg: "You are busy" });
           break;
         }
+
         removeFromQueue(host);
         removeFromQueue(me);
+
         r.guest = me;
         r.guestReady = false;
         p.room = host;
+
         broadcastRoom(r);
         break;
       }
@@ -721,51 +937,68 @@ wss.on("connection", (ws) => {
       case "decline": {
         const host = pending.get(me);
         pending.delete(me);
+
         if (host) sendTo(host, { t: "declined", by: me });
         break;
       }
 
       case "ready": {
         const r = p.room ? rooms.get(p.room) : null;
+
         if (r && r.guest === me) {
           r.guestReady = !r.guestReady;
           broadcastRoom(r);
         }
+
         break;
       }
 
       case "kick": {
         const r = rooms.get(me);
         const target = String(m.name || "");
+
         if (!r || !r.guest || r.guest !== target) {
           send(ws, { t: "error", msg: "Nobody to kick" });
           break;
         }
+
         r.guest = null;
         r.guestReady = false;
+
         const gp = players.get(target);
+
         if (gp) {
           gp.room = null;
           send(gp.ws, { t: "kicked", by: me });
         }
+
         broadcastRoom(r);
         break;
       }
 
       case "start": {
         const r = rooms.get(me);
+
         if (!r || !r.guest) {
           send(ws, { t: "error", msg: "No opponent yet" });
           break;
         }
+
         if (!r.guestReady) {
           send(ws, { t: "error", msg: "Opponent is not ready" });
           break;
         }
+
         r.startAt = Date.now();
         r.paid = false;
         r.res = null;
-        const s = { t: "start", host: r.host, guest: r.guest };
+
+        const s = {
+          t: "start",
+          host: r.host,
+          guest: r.guest
+        };
+
         sendTo(r.host, s);
         sendTo(r.guest, s);
         break;
@@ -773,16 +1006,21 @@ wss.on("connection", (ws) => {
 
       case "matchResult": {
         const r = p.room ? rooms.get(p.room) : null;
+
         if (!r || !r.guest || !r.startAt || r.paid) break;
         if (Date.now() - r.startAt < 20000) break;
+
         r.res = r.res || {};
         r.res[me] = !!m.won;
+
         const other = r.host === me ? r.guest : r.host;
+
         if (r.res[other] === undefined) {
           setTimeout(() => settleMatch(r), 2500);
         } else {
           settleMatch(r);
         }
+
         break;
       }
 
@@ -795,8 +1033,10 @@ wss.on("connection", (ws) => {
 
       case "relay": {
         p.active = true;
+
         const r = p.room ? rooms.get(p.room) : null;
         if (!r) break;
+
         const other = r.host === me ? r.guest : r.host;
         if (other) sendTo(other, { t: "relay", data: m.data });
         break;
@@ -806,17 +1046,25 @@ wss.on("connection", (ws) => {
         const to = String(m.to || "");
         const text = String(m.text || "").trim().slice(0, 200);
         const now = Date.now();
+
         if (!text || now - p.lastChat < 400) break;
         p.lastChat = now;
+
         if (!fset(friends, me).has(to)) {
-          send(ws, { t: "error", msg: "You can only message friends" });
+          send(ws, {
+            t: "error",
+            msg: "You can only message friends"
+          });
           break;
         }
+
         const tp = players.get(to);
+
         if (!tp) {
           send(ws, { t: "pmFail", to, msg: "Player is offline" });
           break;
         }
+
         send(tp.ws, { t: "pm", from: me, text });
         break;
       }
@@ -824,12 +1072,22 @@ wss.on("connection", (ws) => {
       case "gchat": {
         const text = String(m.text || "").trim().slice(0, 160);
         const now = Date.now();
+
         if (!text || now - p.lastChat < 700) break;
         p.lastChat = now;
+
         const mod = isMod(me);
+
         gHist.push({ f: me, t: text, m: mod });
         if (gHist.length > 40) gHist.shift();
-        const msg = { t: "gmsg", from: me, text, m: mod };
+
+        const msg = {
+          t: "gmsg",
+          from: me,
+          text,
+          m: mod
+        };
+
         players.forEach((q) => send(q.ws, msg));
         break;
       }
@@ -843,11 +1101,17 @@ wss.on("connection", (ws) => {
         const list = leaderboardList();
         const real = known.get(me.toLowerCase()) || me;
         const idx = list.findIndex((x) => x.n === real);
+
         send(ws, {
           t: "lb",
           list: list.slice(0, 20),
-          me: { r: idx >= 0 ? idx + 1 : list.length + 1, n: real, s: scores.get(real) || 0 }
+          me: {
+            r: idx >= 0 ? idx + 1 : list.length + 1,
+            n: real,
+            s: scores.get(real) || 0
+          }
         });
+
         break;
       }
 
@@ -856,15 +1120,28 @@ wss.on("connection", (ws) => {
         const kid = String(m.killId || "");
         const tp = players.get(victim);
         const now = Date.now();
-        if (!kid || !tp || victim === me || !p.room || p.room !== tp.room || p.ffa >= 0) break;
+
+        if (!kid || !tp || victim === me || !p.room ||
+            p.room !== tp.room || p.ffa >= 0) break;
+
         if (now - (p.lastScore || 0) < 3000) break;
+
         const key = me + "|" + victim + "|" + kid;
         if (seenKills.has(key)) break;
+
         seenKills.add(key);
         if (seenKills.size > 20000) seenKills.clear();
+
         p.lastScore = now;
+
         const pts = m.head ? 20 : 15;
-        send(ws, { t: "scoreAdd", pts, total: addScore(me, pts) });
+
+        send(ws, {
+          t: "scoreAdd",
+          pts,
+          total: addScore(me, pts)
+        });
+
         break;
       }
 
@@ -875,18 +1152,25 @@ wss.on("connection", (ws) => {
 
       case "ffaJoin": {
         const mp = Number(m.map);
+
         if (!(mp === 0 || mp === 1)) break;
+
         if (tour.match || p.room) {
           send(ws, { t: "error", msg: "Leave your room first" });
           break;
         }
+
         ffaLeave(me);
+
         if (ffa[mp].size >= FFA_MAX) {
           send(ws, { t: "error", msg: "Lobby is full" });
           break;
         }
+
         removeFromQueue(me);
+
         const others = Array.from(ffa[mp].keys());
+
         ffa[mp].set(me, {
           pos: null,
           sent: null,
@@ -897,28 +1181,54 @@ wss.on("connection", (ws) => {
           mv: null,
           lastHitAt: 0
         });
+
         p.ffa = mp;
         p.inGame = true;
-        send(ws, { t: "ffaJoined", map: mp, names: others });
+
+        send(ws, {
+          t: "ffaJoined",
+          map: mp,
+          names: others
+        });
+
         others.forEach((n) => sendTo(n, { t: "fIn", n: me }));
         break;
       }
 
       case "ffaPos": {
         if (p.ffa < 0 || !m.d) break;
+
         const v = ffa[p.ffa].get(me);
         if (!v) break;
+
         const now = Date.now();
+
         if (v.dead) {
           if (now - v.deadAt < 4000) break;
+
           v.dead = false;
           v.mv = null;
+
           ffa[p.ffa].forEach((x, n) => {
-            if (n !== me) sendTo(n, { t: "fEvt", ev: "spawn", from: me });
+            if (n !== me) {
+              sendTo(n, {
+                t: "fEvt",
+                ev: "spawn",
+                from: me
+              });
+            }
           });
         }
+
         if (!moveOk(v.mv, m.d, now)) break;
-        v.mv = { x: m.d.x, z: m.d.z, f: m.d.f, t: now };
+
+        v.mv = {
+          x: m.d.x,
+          z: m.d.z,
+          f: m.d.f,
+          t: now
+        };
+
         v.pos = m.d;
         p.active = true;
         break;
@@ -926,40 +1236,66 @@ wss.on("connection", (ws) => {
 
       case "ffaEvt": {
         if (p.ffa < 0) break;
+
         const room = ffa[p.ffa];
         const mine = room.get(me);
+
         if (!mine) break;
+
         const now = Date.now();
 
         if (m.ev === "hit") {
           const to = String(m.to || "");
           const tv = room.get(to);
+
           if (!tv || tv.dead || mine.dead || to === me) break;
+
           const dmg = Number(m.dmg) || 0;
           if (!hitOk(mine, tv, dmg, now)) break;
+
           tv.lastHit = {
             by: me,
             t: now,
             head: !!m.head,
             gun: Number(mine.pos.gn) || 0
           };
-          sendTo(to, { t: "fEvt", ev: "hit", from: me, dmg });
+
+          sendTo(to, {
+            t: "fEvt",
+            ev: "hit",
+            from: me,
+            dmg
+          });
         } else if (m.ev === "died") {
           if (mine.dead) break;
+
           mine.dead = true;
           mine.deadAt = now;
           mine.pos = null;
           mine.sent = null;
           mine.mv = null;
+
           const lh = mine.lastHit;
           mine.lastHit = null;
+
           room.forEach((x, n) => {
-            if (n !== me) sendTo(n, { t: "fEvt", ev: "died", from: me, fx: Number(m.fx) || 0 });
+            if (n !== me) {
+              sendTo(n, {
+                t: "fEvt",
+                ev: "died",
+                from: me,
+                fx: Number(m.fx) || 0
+              });
+            }
           });
-          if (lh && now - lh.t < 5000 && room.has(lh.by) && lh.by !== me) {
+
+          if (lh && now - lh.t < 5000 &&
+              room.has(lh.by) && lh.by !== me) {
             const kv = room.get(lh.by);
             kv.kills++;
+
             const pts = lh.head ? 20 : 15;
+
             sendTo(lh.by, {
               t: "fKill",
               k: kv.kills,
@@ -970,40 +1306,79 @@ wss.on("connection", (ws) => {
           }
         } else if (m.ev === "pad" && !mine.dead) {
           room.forEach((x, n) => {
-            if (n !== me) sendTo(n, { t: "fEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z });
+            if (n !== me) {
+              sendTo(n, {
+                t: "fEvt",
+                ev: "pad",
+                from: me,
+                x: m.x,
+                y: m.y,
+                z: m.z
+              });
+            }
           });
         } else if (m.ev === "smoke" && !mine.dead) {
           room.forEach((x, n) => {
-            if (n !== me) sendTo(n, { t: "fEvt", ev: "smoke", from: me, x: m.x, y: m.y, z: m.z });
+            if (n !== me) {
+              sendTo(n, {
+                t: "fEvt",
+                ev: "smoke",
+                from: me,
+                x: m.x,
+                y: m.y,
+                z: m.z
+              });
+            }
           });
         } else if (m.ev === "shot" && !mine.dead) {
           if (Number(m.g) === 9) {
             const a = mine.pos;
+
             room.forEach((x, n) => {
               if (n === me) return;
+
               if (a && x.pos) {
                 const dx = a.x - x.pos.x;
                 const dz = a.z - x.pos.z;
                 if (dx * dx + dz * dz > 4900) return;
               }
-              sendTo(n, { t: "fEvt", ev: "shot", from: me, g: 9 });
+
+              sendTo(n, {
+                t: "fEvt",
+                ev: "shot",
+                from: me,
+                g: 9
+              });
             });
+
             break;
           }
+
           const gun = Math.max(0, Math.min(3, Number(m.g) || 0));
+
           if (now - (mine.lastShot || 0) < GUNS[gun].rate * 600) break;
+
           mine.lastShot = now;
           const a = mine.pos;
+
           room.forEach((x, n) => {
             if (n === me) return;
+
             if (a && x.pos) {
               const dx = a.x - x.pos.x;
               const dz = a.z - x.pos.z;
               if (dx * dx + dz * dz > 4900) return;
             }
-            sendTo(n, { t: "fEvt", ev: "shot", from: me, g: gun });
+
+            sendTo(n, {
+              t: "fEvt",
+              ev: "shot",
+              from: me,
+              g: gun
+            });
           });
         }
+
         break;
       }
 
@@ -1014,44 +1389,66 @@ wss.on("connection", (ws) => {
       }
 
       case "friendReq": {
-        let target = String(m.to || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 16);
+        let target = String(m.to || "")
+          .replace(/[^A-Za-z0-9_]/g, "")
+          .slice(0, 16);
+
         const lower = target.toLowerCase();
+
         if (target.length < 3 || lower === me.toLowerCase()) {
           send(ws, { t: "error", msg: "Invalid player" });
           break;
         }
+
         if (known.has(lower)) {
           target = known.get(lower);
         } else {
           known.set(lower, target);
         }
+
         if (fset(friends, me).has(target)) {
           send(ws, { t: "info", msg: "You are already friends" });
           break;
         }
+
         if (fset(friendReqs, me).has(target)) {
           fset(friendReqs, me).delete(target);
           fset(friends, me).add(target);
           fset(friends, target).add(me);
+
           saveSocial();
           pushFriends(me);
           pushFriends(target);
           break;
         }
+
         fset(friendReqs, target).add(me);
         saveSocial();
-        sendTo(target, { t: "friendReq", from: me, live: true });
-        send(ws, { t: "info", msg: "Friend request sent to " + target });
+
+        sendTo(target, {
+          t: "friendReq",
+          from: me,
+          live: true
+        });
+
+        send(ws, {
+          t: "info",
+          msg: "Friend request sent to " + target
+        });
+
         break;
       }
 
       case "friendAccept": {
         const from = String(m.from || "");
         const reqs = fset(friendReqs, me);
+
         if (!reqs.has(from)) break;
+
         reqs.delete(from);
         fset(friends, me).add(from);
         fset(friends, from).add(me);
+
         saveSocial();
         pushFriends(me);
         pushFriends(from);
@@ -1067,8 +1464,10 @@ wss.on("connection", (ws) => {
 
       case "unfriend": {
         const other = String(m.name || "");
+
         fset(friends, me).delete(other);
         fset(friends, other).delete(me);
+
         saveSocial();
         pushFriends(me);
         pushFriends(other);
@@ -1077,12 +1476,15 @@ wss.on("connection", (ws) => {
 
       case "modSearch": {
         if (!isMod(me)) break;
+
         const q = String(m.q || "").trim().toLowerCase();
         const found = [];
+
         if (q.length > 0) {
           known.forEach((real, low) => {
             if (low.includes(q)) {
               const b = bans.get(low);
+
               found.push({
                 n: real,
                 b: !!b,
@@ -1092,88 +1494,154 @@ wss.on("connection", (ws) => {
             }
           });
         }
-        found.sort((a, b) => a.s - b.s || a.n.localeCompare(b.n));
+
+        found.sort((a, b) =>
+          a.s - b.s || a.n.localeCompare(b.n)
+        );
+
         send(ws, {
           t: "modResults",
-          list: found.slice(0, 5).map((x) => ({ n: x.n, b: x.b, r: x.r }))
+          list: found.slice(0, 5).map((x) => ({
+            n: x.n,
+            b: x.b,
+            r: x.r
+          }))
         });
+
         break;
       }
 
       case "modBan": {
         if (!isMod(me)) break;
+
         const low = String(m.name || "").toLowerCase();
         const real = known.get(low);
         const reason = String(m.reason || "").trim().slice(0, 120);
+
         if (!real) {
           send(ws, { t: "error", msg: "Account not found" });
           break;
         }
+
         if (isMod(real)) {
-          send(ws, { t: "error", msg: "You cannot ban a moderator" });
+          send(ws, {
+            t: "error",
+            msg: "You cannot ban a moderator"
+          });
           break;
         }
+
         if (reason.length === 0) {
           send(ws, { t: "error", msg: "Reason required" });
           break;
         }
-        bans.set(low, { name: real, reason, by: me, at: Date.now() });
+
+        bans.set(low, {
+          name: real,
+          reason,
+          by: me,
+          at: Date.now()
+        });
+
         saveBans();
+
         const tp = players.get(real);
+
         if (tp) {
           send(tp.ws, { t: "banned", reason });
+
           setTimeout(() => {
             try {
               tp.ws.close();
             } catch (e) {}
           }, 400);
         }
-        send(ws, { t: "modOk", msg: real + " was banned" });
+
+        send(ws, {
+          t: "modOk",
+          msg: real + " was banned"
+        });
+
         break;
       }
 
       case "modUnban": {
         if (!isMod(me)) break;
+
         const low = String(m.name || "").toLowerCase();
+
         if (bans.delete(low)) {
           saveBans();
-          send(ws, { t: "modOk", msg: (known.get(low) || low) + " was unbanned" });
+
+          send(ws, {
+            t: "modOk",
+            msg: (known.get(low) || low) + " was unbanned"
+          });
         } else {
-          send(ws, { t: "error", msg: "That account is not banned" });
+          send(ws, {
+            t: "error",
+            msg: "That account is not banned"
+          });
         }
+
         break;
       }
 
       case "modAnnounce": {
         if (!isMod(me)) break;
+
         const text = String(m.text || "").trim().slice(0, 160);
         if (text.length === 0) break;
-        players.forEach((q) => send(q.ws, { t: "announce", text, by: me }));
-        send(ws, { t: "modOk", msg: "Announcement sent" });
+
+        players.forEach((q) =>
+          send(q.ws, {
+            t: "announce",
+            text,
+            by: me
+          })
+        );
+
+        send(ws, {
+          t: "modOk",
+          msg: "Announcement sent"
+        });
+
         break;
       }
 
       case "modLowTex": {
         if (!isMod(me)) break;
+
         const low = String(m.name || "").toLowerCase();
         const real = known.get(low);
+
         if (!real) {
           send(ws, { t: "error", msg: "Account not found" });
           break;
         }
+
         lowSet.add(low);
         saveLow();
+
         sendTo(real, { t: "lowtexGrant" });
-        send(ws, { t: "modOk", msg: "LowTex sent to " + real });
+
+        send(ws, {
+          t: "modOk",
+          msg: "LowTex sent to " + real
+        });
+
         break;
       }
 
       case "tourToggle": {
         if (!isMod(me)) break;
+
         tour.isPublic = !!m.on;
+
         if (!tour.isPublic) {
           for (let i = 0; i < TOUR_SLOTS; i++) {
             const n = tour.players[i];
+
             if (n && !isMod(n)) {
               tour.players[i] = null;
               tour.ready.delete(n);
@@ -1181,6 +1649,7 @@ wss.on("connection", (ws) => {
             }
           }
         }
+
         broadcastTourVis();
         broadcastTour();
         break;
@@ -1188,33 +1657,51 @@ wss.on("connection", (ws) => {
 
       case "tourJoin": {
         const slot = Number(m.slot);
+
         if (tour.match) {
-          send(ws, { t: "error", msg: "Tournament in progress" });
+          send(ws, {
+            t: "error",
+            msg: "Tournament in progress"
+          });
           break;
         }
+
         if (!tour.isPublic && !isMod(me)) {
-          send(ws, { t: "error", msg: "Tournament is private" });
+          send(ws, {
+            t: "error",
+            msg: "Tournament is private"
+          });
           break;
         }
-        if (!(slot >= 0 && slot < TOUR_SLOTS) || tour.players[slot] !== null) break;
+
+        if (!(slot >= 0 && slot < TOUR_SLOTS) ||
+            tour.players[slot] !== null) break;
+
         removeFromTour(me);
         tour.players[slot] = me;
+
         broadcastTour();
         break;
       }
 
       case "tourModSeat": {
         if (!isMod(me) || tour.match) break;
+
         const slot = Number(m.slot);
-        if (!(slot >= 0 && slot < TOUR_MOD_SLOTS) || tour.mods[slot] !== null) break;
+
+        if (!(slot >= 0 && slot < TOUR_MOD_SLOTS) ||
+            tour.mods[slot] !== null) break;
+
         removeFromTour(me);
         tour.mods[slot] = me;
+
         broadcastTour();
         break;
       }
 
       case "tourLeave": {
         if (tour.match) break;
+
         p.active = false;
         removeFromTour(me);
         broadcastTour();
@@ -1223,113 +1710,237 @@ wss.on("connection", (ws) => {
 
       case "tourReady": {
         if (tour.match || !tour.players.some((x) => x === me)) break;
-        if (tour.ready.has(me)) tour.ready.delete(me);
-        else tour.ready.add(me);
+
+        if (tour.ready.has(me)) {
+          tour.ready.delete(me);
+        } else {
+          tour.ready.add(me);
+        }
+
         broadcastTour();
         break;
       }
 
       case "tourStart": {
         if (!isMod(me) || !tour.mods.some((x) => x === me)) {
-          send(ws, { t: "error", msg: "Sit in a moderator slot to start" });
+          send(ws, {
+            t: "error",
+            msg: "Sit in a moderator slot to start"
+          });
           break;
         }
+
         if (tour.match) break;
-        const list = tour.players.filter((n) => n && tour.ready.has(n) && players.has(n));
-        if (list.length < TOUR_MIN) {
-          send(ws, { t: "error", msg: "Need at least 2 ready players" });
+
+        const readyPlayers = [];
+
+        for (let i = 0; i < TOUR_SLOTS; i++) {
+          const name = tour.players[i];
+
+          if (name && tour.ready.has(name) && players.has(name)) {
+            readyPlayers.push({
+              name,
+              slot: i
+            });
+          }
+        }
+
+        if (readyPlayers.length < TOUR_MIN) {
+          send(ws, {
+            t: "error",
+            msg: "Need at least 2 ready players"
+          });
           break;
         }
-        const specs = tour.mods.filter((n) => n && players.has(n));
-        tour.match = {
-          names: new Set(list),
-          alive: new Set(list),
-          specs: new Set(specs),
-          pos: new Map(),
-          mv: new Map(),
-          hitAt: new Map()
-        };
+
+        const matches = [];
+
+        for (let i = 0; i + 1 < readyPlayers.length; i += 2) {
+          const a = readyPlayers[i];
+          const b = readyPlayers[i + 1];
+
+          matches.push({
+            slots: [a.slot, b.slot],
+            names: new Set([a.name, b.name]),
+            alive: new Set([a.name, b.name]),
+            specs: new Set(),
+            pos: new Map(),
+            mv: new Map(),
+            hitAt: new Map(),
+            finished: false
+          });
+        }
+
+        if (matches.length === 0) break;
+
+        tour.match = { matches };
         tour.started = true;
-        list.forEach((n, i) => {
-          removeFromQueue(n);
-          leave(n);
-          const q = players.get(n);
-          if (q) {
-            q.inGame = true;
-            send(q.ws, { t: "tourBegin", players: list, idx: i, role: "p" });
-          }
+
+        matches.forEach((mt) => {
+          const pair = Array.from(mt.names);
+
+          pair.forEach((name, idx) => {
+            removeFromQueue(name);
+            leave(name);
+
+            const q = players.get(name);
+
+            if (q) {
+              q.inGame = true;
+              q.active = false;
+
+              send(q.ws, {
+                t: "tourBegin",
+                players: pair,
+                idx,
+                role: "p"
+              });
+            }
+          });
         });
-        specs.forEach((n) => {
-          const q = players.get(n);
-          if (q) {
-            q.inGame = true;
-            send(q.ws, { t: "tourBegin", players: list, idx: -1, role: "s" });
-          }
-        });
+
         broadcastTour();
+        break;
+      }
+
+      case "tourSpec": {
+        const slot = Number(m.slot);
+
+        if (!Number.isInteger(slot) ||
+            slot < 0 || slot >= TOUR_SLOTS) break;
+
+        tourSpectate(me, slot);
         break;
       }
 
       case "tourKick": {
         if (!isMod(me) || tour.match) break;
+
         const target = String(m.name || "");
+
         removeFromTour(target);
         sendTo(target, { t: "tourKicked", by: me });
+
         broadcastTour();
         break;
       }
 
       case "tPos": {
-        const mt = tour.match;
-        if (!mt || !mt.alive.has(me) || !m.d) break;
+        const mt = getTourMatch(me);
+
+        if (!mt || !m.d) break;
+
         const now = Date.now();
+
         if (!moveOk(mt.mv.get(me), m.d, now)) break;
-        mt.mv.set(me, { x: m.d.x, z: m.d.z, f: m.d.f, t: now });
+
+        mt.mv.set(me, {
+          x: m.d.x,
+          z: m.d.z,
+          f: m.d.f,
+          t: now
+        });
+
         mt.pos.set(me, m.d);
         break;
       }
 
       case "tEvt": {
-        const mt = tour.match;
-        if (!mt || !mt.alive.has(me)) break;
+        const mt = getTourMatch(me);
+
+        if (!mt) break;
+
         if (m.ev === "hit") {
           const to = String(m.to || "");
+
           if (!mt.alive.has(to) || to === me) break;
-          const A = { pos: mt.pos.get(me), lastHitAt: mt.hitAt.get(me) || 0 };
+
+          const A = {
+            pos: mt.pos.get(me),
+            lastHitAt: mt.hitAt.get(me) || 0
+          };
+
           const dmg = Number(m.dmg) || 0;
-          if (!hitOk(A, { pos: mt.pos.get(to) }, dmg, Date.now())) break;
+
+          if (!hitOk(
+            A,
+            { pos: mt.pos.get(to) },
+            dmg,
+            Date.now()
+          )) break;
+
           mt.hitAt.set(me, A.lastHitAt);
-          sendTo(to, { t: "tEvt", ev: "hit", from: me, dmg });
+
+          sendTo(to, {
+            t: "tEvt",
+            ev: "hit",
+            from: me,
+            dmg
+          });
         } else if (m.ev === "died") {
-          tourDeath(me, Number(m.fx) || 0);
+          tourDeath(mt, me, Number(m.fx) || 0);
         } else if (m.ev === "pad") {
-          tourSend(mt, { t: "tEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z }, me);
+          tourSend(mt, {
+            t: "tEvt",
+            ev: "pad",
+            from: me,
+            x: m.x,
+            y: m.y,
+            z: m.z
+          }, me);
         } else if (m.ev === "smoke") {
-          tourSend(mt, { t: "tEvt", ev: "smoke", from: me, x: m.x, y: m.y, z: m.z }, me);
+          tourSend(mt, {
+            t: "tEvt",
+            ev: "smoke",
+            from: me,
+            x: m.x,
+            y: m.y,
+            z: m.z
+          }, me);
         } else if (m.ev === "shot") {
           const a = mt.pos.get(me);
-          const msg = { t: "tEvt", ev: "shot", from: me, g: Number(m.g) || 0 };
+
+          const msg = {
+            t: "tEvt",
+            ev: "shot",
+            from: me,
+            g: Number(m.g) || 0
+          };
+
           const recv = new Set([...mt.alive, ...mt.specs]);
+
           recv.forEach((n) => {
             if (n === me) return;
+
             const b = mt.pos.get(n);
+
             if (a && b) {
               const dx = a.x - b.x;
               const dz = a.z - b.z;
+
               if (dx * dx + dz * dz > 4900) return;
             }
+
             sendTo(n, msg);
           });
         }
+
         break;
       }
 
       case "tLeave": {
-        const mt = tour.match;
+        const mt = getTourMatch(me);
+
         if (mt) {
-          tourDeath(me, 0);
-          mt.specs.delete(me);
+          tourDeath(mt, me, 0);
         }
+
+        if (tour.match) {
+          tour.match.matches.forEach((match) => {
+            match.specs.delete(me);
+          });
+        }
+
         p.inGame = false;
         p.active = false;
         break;
@@ -1342,10 +1953,22 @@ wss.on("connection", (ws) => {
 
   ws.on("close", () => {
     if (!me) return;
+
     const p = players.get(me);
+
     if (p && p.ws === ws) {
-      tourDeath(me, 0);
-      if (tour.match) tour.match.specs.delete(me);
+      const mt = getTourMatch(me);
+
+      if (mt) {
+        tourDeath(mt, me, 0);
+      }
+
+      if (tour.match) {
+        tour.match.matches.forEach((match) => {
+          match.specs.delete(me);
+        });
+      }
+
       removeFromQueue(me);
       ffaLeave(me);
       leave(me);
@@ -1364,5 +1987,8 @@ setInterval(() => {
 }, 25000);
 
 server.listen(PORT, () => {
-  console.log("Server running on port " + PORT + ", moderators loaded: " + modSet.size);
+  console.log(
+    "Server running on port " + PORT +
+    ", moderators loaded: " + modSet.size
+  );
 });
