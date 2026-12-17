@@ -5,10 +5,13 @@ const https = require("https");
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const ID_FILE = path.join(DATA_DIR, "idmap.json");
+const DEV_FILE = path.join(DATA_DIR, "devmap.json");
 const UBAN_FILE = path.join(DATA_DIR, "uidbans.json");
 const API_KEY = process.env.FIREBASE_API_KEY || "";
 const MIN_VERSION = Number(process.env.MIN_VERSION || 0);
 const SIGS = (process.env.APK_SIGS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+const DEV_EXEMPT = new Set((process.env.DEV_EXEMPT || "achrozero").split(",")
+  .map((s) => s.trim().toLowerCase()).filter(Boolean));
 
 const GUNS = [
   { rate: 0.30, maxDmg: 150, range: 50 },
@@ -21,17 +24,15 @@ const MAX_VSPEED = 38;
 
 const nameToUid = new Map();
 const uidToName = new Map();
+const devToUid = new Map();
 const uidBans = new Map();
 
-function load() {
+function readJson(file) {
   try {
-    const o = JSON.parse(fs.readFileSync(ID_FILE, "utf8"));
-    Object.keys(o).forEach((k) => { nameToUid.set(k, o[k]); uidToName.set(o[k], k); });
-  } catch (e) {}
-  try {
-    const o = JSON.parse(fs.readFileSync(UBAN_FILE, "utf8"));
-    Object.keys(o).forEach((k) => uidBans.set(k, o[k]));
-  } catch (e) {}
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    return null;
+  }
 }
 
 function save(file, map) {
@@ -42,7 +43,19 @@ function save(file, map) {
     fs.writeFileSync(file, JSON.stringify(o));
   } catch (e) {}
 }
-load();
+
+(function load() {
+  const a = readJson(ID_FILE);
+  if (a) Object.keys(a).forEach((k) => { nameToUid.set(k, a[k]); uidToName.set(a[k], k); });
+  const d = readJson(DEV_FILE);
+  if (d) Object.keys(d).forEach((k) => devToUid.set(k, d[k]));
+  const b = readJson(UBAN_FILE);
+  if (b) Object.keys(b).forEach((k) => uidBans.set(k, b[k]));
+})();
+
+function enforcing() {
+  return !!API_KEY;
+}
 
 function verifyToken(tok, cb) {
   let done = false;
@@ -70,16 +83,59 @@ function verifyToken(tok, cb) {
   req.end();
 }
 
-function bind(name, uid) {
+function bindName(name, uid) {
   const low = name.toLowerCase();
   const pu = nameToUid.get(low);
   const pn = uidToName.get(uid);
-  if (pu && pu !== uid) return "name-taken";
-  if (pn && pn !== low) return "uid-has-other-name";
-  nameToUid.set(low, uid);
-  uidToName.set(uid, low);
-  save(ID_FILE, nameToUid);
-  return "ok";
+  if (pu && pu !== uid) return false;
+  if (pn && pn !== low) return false;
+  if (!pu) {
+    nameToUid.set(low, uid);
+    uidToName.set(uid, low);
+    save(ID_FILE, nameToUid);
+  }
+  return true;
+}
+
+function bindDevice(dev, uid, name) {
+  if (!dev || dev.length < 16 || DEV_EXEMPT.has(name.toLowerCase())) return true;
+  const cur = devToUid.get(dev);
+  if (cur && cur !== uid) return false;
+  if (!cur) {
+    devToUid.set(dev, uid);
+    save(DEV_FILE, devToUid);
+  }
+  return true;
+}
+
+function initTrust(verified, flags) {
+  let t = 100;
+  if (!verified) t -= 20;
+  if (flags & (1 | 2 | 4 | 64)) t -= 30;
+  return t;
+}
+
+function checkLogin(m, name, cb) {
+  const v = Number(m.v) || 0;
+  if (MIN_VERSION && v < MIN_VERSION) { cb({ ok: false, msg: "Please update the game" }); return; }
+  let flags = Number(m.ig) || 0;
+  const sg = String(m.sg || "").toLowerCase();
+  if (SIGS.length && sg && SIGS.indexOf(sg) < 0) flags |= 64;
+  const dev = String(m.dev || "");
+  verifyToken(String(m.tok || ""), (uid) => {
+    if (!uid) {
+      if (API_KEY && nameToUid.has(name.toLowerCase())) {
+        cb({ ok: false, msg: "Please update the game to log in" });
+        return;
+      }
+      cb({ ok: true, verified: false, flags, trust: initTrust(false, flags) });
+      return;
+    }
+    if (uidBans.has(uid)) { cb({ ok: false, banned: true, reason: uidBans.get(uid), msg: "Banned" }); return; }
+    if (!bindName(name, uid)) { cb({ ok: false, msg: "Account name mismatch" }); return; }
+    if (!bindDevice(dev, uid, name)) { cb({ ok: false, msg: "Only one account is allowed per device" }); return; }
+    cb({ ok: true, verified: true, uid, flags, trust: initTrust(true, flags) });
+  });
 }
 
 function banName(name, reason) {
@@ -95,50 +151,24 @@ function unbanName(name) {
   if (uid && uidBans.delete(uid)) save(UBAN_FILE, uidBans);
 }
 
-function checkLogin(m, name, cb) {
-  const v = Number(m.v) || 0;
-  if (MIN_VERSION && v < MIN_VERSION) { cb({ ok: false, msg: "Please update the game" }); return; }
-  let flags = Number(m.ig) || 0;
-  const sg = String(m.sg || "").toLowerCase();
-  if (SIGS.length && sg && SIGS.indexOf(sg) < 0) flags |= 64;
-  verifyToken(String(m.tok || ""), (uid) => {
-    if (!uid) { cb({ ok: true, verified: false, flags, trust: initTrust(false, flags) }); return; }
-    if (uidBans.has(uid)) { cb({ ok: false, banned: true, reason: uidBans.get(uid), msg: "Banned" }); return; }
-    if (bind(name, uid) !== "ok") { cb({ ok: false, msg: "Account name mismatch" }); return; }
-    cb({ ok: true, verified: true, flags, uid, trust: initTrust(true, flags) });
-  });
-}
-
-function initTrust(verified, flags) {
-  let t = 100;
-  if (!verified) t -= 30;
-  if (flags & (1 | 2 | 64)) t -= 40;
-  return t;
-}
-
-function trusted(p) {
-  return !!(p && p.verified && p.trust >= 50);
-}
-
 function penalize(p, n) {
   p.trust = Math.max(0, (p.trust === undefined ? 100 : p.trust) - n);
 }
 
 function moveOk(prev, d, now) {
+  if (!d || !isFinite(d.x) || !isFinite(d.z)) return false;
   if (!prev) return true;
   const dt = Math.max(0.05, (now - prev.t) / 1000);
   const dx = d.x - prev.x;
   const dz = d.z - prev.z;
   if (Math.sqrt(dx * dx + dz * dz) / dt > MAX_SPEED) return false;
-  const df = d.f !== undefined ? Number(d.f) : Number(d.feet || 0);
-  const pf = prev.f !== undefined ? Number(prev.f) : Number(prev.feet || 0);
-  if (Math.abs(df - pf) / dt > MAX_VSPEED) return false;
+  if (Math.abs((d.f || 0) - (prev.f || 0)) / dt > MAX_VSPEED) return false;
   return true;
 }
 
 function hitOk(a, t, dmg, now) {
   if (!a || !a.pos || !t || !t.pos) return false;
-  const gun = Math.max(0, Math.min(3, Number(a.pos.gn !== undefined ? a.pos.gn : a.pos.gun) || 0));
+  const gun = Math.max(0, Math.min(3, Number(a.pos.gn) || 0));
   const G = GUNS[gun];
   if (!(dmg > 0) || dmg > G.maxDmg) return false;
   if (now - (a.lastHitAt || 0) < G.rate * 700) return false;
@@ -146,10 +176,10 @@ function hitOk(a, t, dmg, now) {
   const dz = t.pos.z - a.pos.z;
   const dist = Math.sqrt(dx * dx + dz * dz);
   if (dist > G.range + 8) return false;
-  if (Math.abs((t.pos.f || t.pos.feet || 0) - (a.pos.f || a.pos.feet || 0)) > 45) return false;
+  if (Math.abs((t.pos.f || 0) - (a.pos.f || 0)) > 45) return false;
   let diff = 0;
   if (dist > 4) {
-    diff = Math.atan2(dx, dz) - (a.pos.yw !== undefined ? a.pos.yw : (a.pos.yaw || 0));
+    diff = Math.atan2(dx, dz) - (a.pos.yw || 0);
     diff = Math.atan2(Math.sin(diff), Math.cos(diff));
     if (Math.abs(diff) > 0.9) return false;
   }
@@ -185,6 +215,6 @@ function sanitizeName(s) {
 }
 
 module.exports = {
-  GUNS, checkLogin, banName, unbanName, trusted, penalize,
+  GUNS, enforcing, checkLogin, banName, unbanName, penalize,
   moveOk, hitOk, relayOk, sanitizeName
 };
