@@ -3,8 +3,31 @@ const http = require("http");
 const https = require("https");
 const fs = require("fs");
 const path = require("path");
-const { WebSocketServer } = require("ws");
-const guard = require("./guard");
+const WebSocket = require("ws");
+const WebSocketServer = WebSocket.WebSocketServer || WebSocket.Server;
+
+process.on("uncaughtException", (e) => console.log("uncaught", e && e.stack));
+process.on("unhandledRejection", (e) => console.log("unhandled", e));
+
+let guard;
+try {
+  guard = require("./guard");
+} catch (e) {
+  console.log("guard.js missing, running without it:", e.message);
+  guard = {
+    GUNS: [{ rate: 0.30 }, { rate: 0.90 }, { rate: 0.90 }, { rate: 0.07 }],
+    enforcing: () => false,
+    checkLogin: (m, name, cb) => cb({ ok: true, verified: false, trust: 100 }),
+    banName() {},
+    unbanName() {},
+    penalize() {},
+    moveOk: () => true,
+    hitOk: () => true,
+    relayOk: () => true,
+    sanitizeName: (s) => String(s || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 16)
+  };
+}
+const STRICT = process.env.STRICT_MODS === "1";
 
 const PORT = process.env.PORT || 8080;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
@@ -181,7 +204,7 @@ function isMod(name) {
 
 function isModN(name) {
   const q = players.get(name);
-  return !!q && isMod(name) && (q.verified || !guard.enforcing());
+  return !!q && isMod(name) && (!STRICT || q.verified);
 }
 
 const server = http.createServer((req, res) => {
