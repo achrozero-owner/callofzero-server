@@ -207,6 +207,8 @@ function isModN(name) {
   return !!q && isMod(name) && (!STRICT || q.verified);
 }
 
+const vote = require("./vote")({ players, send, isModN, dataDir: DATA_DIR });
+
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
   res.end("Call Of Zero server OK");
@@ -529,6 +531,7 @@ wss.on("connection", (ws) => {
         const reqs = friendReqs.get(real);
         if (reqs) reqs.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
         send(ws, tourPayload());
+        vote.onLogin(pl);
         send(ws, { t: "ghist", list: gHist });
       });
       return;
@@ -831,7 +834,7 @@ wss.on("connection", (ws) => {
         break;
 
       case "lbGet": {
-        const gun = Number.isInteger(m.gun) ? Math.max(-1, Math.min(3, m.gun)) : -1;
+        const gun = Number.isInteger(m.gun) ? Math.max(0, Math.min(3, m.gun)) : 0;
         const list = leaderboardList(gun);
         const idx = list.findIndex((x) => x.n === me);
         send(ws, {
@@ -1185,6 +1188,13 @@ wss.on("connection", (ws) => {
       case "ffaLeave":
         ffaLeave(me);
         p.inGame = false;
+        break;
+
+      case "voteGet":
+      case "voteMode":
+      case "voteCreate":
+      case "voteCast":
+        vote.handle(p, m, ws);
         break;
 
       default:
