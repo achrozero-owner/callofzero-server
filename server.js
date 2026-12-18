@@ -46,6 +46,7 @@ const FFA_MAX = 12;
 const KILL_PTS = 15;
 const HEAD_PTS = 20;
 const WIN_PTS = 50;
+const NAMEPLATE_VER = Number(process.env.NAMEPLATE_VER || 6);
 
 const players = new Map();
 const rooms = new Map();
@@ -252,6 +253,13 @@ function sendTo(name, obj) {
   if (p) send(p.ws, obj);
 }
 
+function elimNotice(killer, victim) {
+  const kp = players.get(killer);
+  const vp = players.get(victim);
+  if (kp && kp.ver < NAMEPLATE_VER) send(kp.ws, { t: "announce", text: "ELIMINATED " + victim, by: "" });
+  if (vp && vp.ver < NAMEPLATE_VER) send(vp.ws, { t: "announce", text: "ELIMINATED BY " + killer, by: "" });
+}
+
 function fset(map, name) {
   if (!map.has(name)) map.set(name, new Set());
   return map.get(name);
@@ -273,7 +281,10 @@ function notifyFriends(name) {
 }
 
 function roomState(r) {
-  return { t: "room", host: r.host, guest: r.guest || "", guestReady: r.guestReady };
+  return {
+    t: "room", host: r.host, guest: r.guest || "", guestReady: r.guestReady,
+    hAu: coz.auraOf(r.host), gAu: r.guest ? coz.auraOf(r.guest) : false
+  };
 }
 
 function broadcastRoom(r) {
@@ -417,6 +428,12 @@ function tourDeath(name, fx) {
   mt.alive.delete(name);
   mt.pos.delete(name);
   mt.specs.add(name);
+  const lh = mt.lastHit.get(name);
+  if (lh && Date.now() - lh.t < 5000) {
+    sendTo(lh.by, { t: "tEvt", ev: "kill", v: name });
+    sendTo(name, { t: "tEvt", ev: "killedBy", from: lh.by });
+    elimNotice(lh.by, name);
+  }
   tourSend(mt, { t: "tEvt", ev: "died", from: name, fx: fx || 0 }, name);
   tourEndCheck();
 }
@@ -542,6 +559,7 @@ wss.on("connection", (ws) => {
         }
         const pl = {
           ws, name: real, uid: res.uid || "", verified: !!res.verified, trust: res.trust,
+          ver: Number(m.v) || 0,
           room: null, busy: false, inGame: false, lastInvite: 0, last: Date.now(),
           active: false, ffa: -1, lastChat: 0, lastPos: null, mv: null, lastHitAt: 0, perfect: 0
         };
@@ -1026,7 +1044,7 @@ wss.on("connection", (ws) => {
         const specs = tour.mods.filter((n) => n && players.has(n));
         tour.match = {
           names: new Set(list), alive: new Set(list), specs: new Set(specs),
-          pos: new Map(), mv: new Map(), hitAt: new Map(), moved: new Map(), pose: new Map(), startAt: Date.now()
+          pos: new Map(), mv: new Map(), hitAt: new Map(), lastHit: new Map(), moved: new Map(), pose: new Map(), startAt: Date.now()
         };
         tour.started = true;
         list.forEach((n, i) => {
@@ -1085,6 +1103,7 @@ wss.on("connection", (ws) => {
           const dmg = Number(m.dmg) || 0;
           if (!guard.hitOk(A, { pos: mt.pos.get(to) }, dmg, now)) break;
           mt.hitAt.set(me, A.lastHitAt);
+          mt.lastHit.set(to, { by: me, t: now });
           sendTo(to, { t: "tEvt", ev: "hit", from: me, dmg });
         } else if (m.ev === "died") {
           tourDeath(me, Number(m.fx) || 0);
@@ -1197,8 +1216,10 @@ wss.on("connection", (ws) => {
             const kv = room.get(lh.by);
             kv.kills++;
             const pts = lh.head ? HEAD_PTS : KILL_PTS;
-            sendTo(lh.by, { t: "fKill", k: kv.kills, pts, gun: lh.gun,
+            sendTo(lh.by, { t: "fKill", k: kv.kills, pts, gun: lh.gun, v: me,
               total: addScore(lh.by, pts, lh.gun) });
+            sendTo(me, { t: "fEvt", ev: "killedBy", from: lh.by });
+            elimNotice(lh.by, me);
           }
         } else if (m.ev === "pad" && !mine.dead) {
           room.forEach((x, n) => {
