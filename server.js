@@ -47,6 +47,7 @@ const KILL_PTS = 15;
 const HEAD_PTS = 20;
 const WIN_PTS = 50;
 const NAMEPLATE_VER = Number(process.env.NAMEPLATE_VER || 6);
+const SCORE_VER = 3;
 
 const players = new Map();
 const rooms = new Map();
@@ -104,8 +105,7 @@ function loadAll() {
       fs.renameSync(OLD_SCORE_FILE, path.join(DATA_DIR, "scores_old_" + Date.now() + ".json"));
     }
   } catch (e) {}
-  const sc = readJson(SCORE_FILE);
-  if (sc) Object.keys(sc).forEach((k) => scores.set(k, sc[k]));
+  loadScores();
 }
 loadAll();
 
@@ -132,9 +132,23 @@ function saveLow() {
 }
 
 let scoreTimer = null;
+function loadScores() {
+  const sc = readJson(SCORE_FILE);
+  if (sc && sc._v === SCORE_VER && sc.s) {
+    Object.keys(sc.s).forEach((k) => scores.set(k, sc.s[k]));
+  } else {
+    if (sc) {
+      try {
+        fs.writeFileSync(SCORE_FILE + ".bak" + Date.now(), JSON.stringify(sc));
+      } catch (e) {}
+    }
+    flushScores();
+  }
+}
+
 function flushScores() {
-  const o = {};
-  scores.forEach((v, k) => { o[k] = v; });
+  const o = { _v: SCORE_VER, s: {} };
+  scores.forEach((v, k) => { o.s[k] = v; });
   writeJson(SCORE_FILE, o);
 }
 function saveScores() {
@@ -251,13 +265,6 @@ function send(ws, obj) {
 function sendTo(name, obj) {
   const p = players.get(name);
   if (p) send(p.ws, obj);
-}
-
-function elimNotice(killer, victim) {
-  const kp = players.get(killer);
-  const vp = players.get(victim);
-  if (kp && kp.ver < NAMEPLATE_VER) send(kp.ws, { t: "announce", text: "ELIMINATED " + victim, by: "" });
-  if (vp && vp.ver < NAMEPLATE_VER) send(vp.ws, { t: "announce", text: "ELIMINATED BY " + killer, by: "" });
 }
 
 function fset(map, name) {
@@ -432,7 +439,6 @@ function tourDeath(name, fx) {
   if (lh && Date.now() - lh.t < 5000) {
     sendTo(lh.by, { t: "tEvt", ev: "kill", v: name });
     sendTo(name, { t: "tEvt", ev: "killedBy", from: lh.by });
-    elimNotice(lh.by, name);
   }
   tourSend(mt, { t: "tEvt", ev: "died", from: name, fx: fx || 0 }, name);
   tourEndCheck();
@@ -1219,7 +1225,6 @@ wss.on("connection", (ws) => {
             sendTo(lh.by, { t: "fKill", k: kv.kills, pts, gun: lh.gun, v: me,
               total: addScore(lh.by, pts, lh.gun) });
             sendTo(me, { t: "fEvt", ev: "killedBy", from: lh.by });
-            elimNotice(lh.by, me);
           }
         } else if (m.ev === "pad" && !mine.dead) {
           room.forEach((x, n) => {
@@ -1253,6 +1258,7 @@ wss.on("connection", (ws) => {
         break;
 
       case "cozGet":
+      case "auraToggle":
       case "auraSpin":
       case "cozCode":
       case "cozSend":
