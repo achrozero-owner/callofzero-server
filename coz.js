@@ -4,15 +4,21 @@ const path = require("path");
 const crypto = require("crypto");
 
 module.exports = function (ctx) {
+  const V = 2;
   const file = path.join(ctx.dataDir, "coz.json");
   const CODE = String(process.env.COZ_CODE || "6767");
   const TOUR_COINS = Number(process.env.TOUR_COINS || 3);
-  let db = {};
+  let db = { _v: V, u: {} };
   try {
-    db = JSON.parse(fs.readFileSync(file, "utf8")) || {};
-  } catch (e) {
-    db = {};
-  }
+    const raw = fs.readFileSync(file, "utf8");
+    const o = JSON.parse(raw);
+    if (o && o._v === V && o.u) {
+      db = o;
+    } else {
+      fs.writeFileSync(file + ".bak" + Date.now(), raw);
+      fs.writeFileSync(file, JSON.stringify(db));
+    }
+  } catch (e) {}
   let timer = null;
 
   function save() {
@@ -28,13 +34,14 @@ module.exports = function (ctx) {
 
   function rec(name) {
     const k = String(name).toLowerCase();
-    if (!db[k]) db[k] = { n: name, c: 0, a: false };
-    return db[k];
+    if (!db.u[k]) db.u[k] = { n: name, c: 0, a: false, s: crypto.randomInt(8), e: [] };
+    return db.u[k];
   }
 
   function view(name) {
-    const r = db[String(name).toLowerCase()];
-    return { t: "coz", coins: r ? r.c : 0, aura: !!(r && r.a) };
+    const r = db.u[String(name).toLowerCase()];
+    if (!r) return { t: "coz", coins: 0, aura: false, slot: -1, empties: [] };
+    return { t: "coz", coins: r.c, aura: r.a, slot: r.a ? r.s : -1, empties: r.e };
   }
 
   function push(name) {
@@ -42,7 +49,7 @@ module.exports = function (ctx) {
   }
 
   function auraOf(name) {
-    const r = db[String(name).toLowerCase()];
+    const r = db.u[String(name).toLowerCase()];
     return !!(r && r.a);
   }
 
@@ -64,7 +71,7 @@ module.exports = function (ctx) {
     if (m.t === "cozGet") {
       ctx.send(ws, view(p.name));
     } else if (m.t === "auraSpin") {
-      if (now - (p.lastSpin || 0) < 1500 || p.spinning) return;
+      if (now - (p.lastSpin || 0) < 1500) return;
       p.lastSpin = now;
       const r = rec(p.name);
       if (r.a) {
@@ -76,12 +83,22 @@ module.exports = function (ctx) {
         return;
       }
       r.c -= 1;
-      const win = crypto.randomInt(100) < 25;
-      const slot = crypto.randomInt(8);
-      if (win) r.a = true;
-      p.aura = r.a;
+      const left = [];
+      for (let i = 0; i < 8; i++) {
+        if (i !== r.s && !r.e.includes(i)) left.push(i);
+      }
+      const win = left.length === 0 ? true : crypto.randomInt(100) < 40;
+      let slot;
+      if (win) {
+        slot = r.s;
+        r.a = true;
+        p.aura = true;
+      } else {
+        slot = left[crypto.randomInt(left.length)];
+        r.e.push(slot);
+      }
       save();
-      ctx.send(ws, { t: "auraResult", win, slot, coins: r.c, aura: r.a });
+      ctx.send(ws, { t: "auraResult", win, slot, coins: r.c, aura: r.a, empties: r.e });
     } else if (m.t === "cozCode") {
       if (!ctx.isModN(p.name)) return;
       if ((p.cozLock || 0) > now) {
@@ -115,7 +132,6 @@ module.exports = function (ctx) {
         return;
       }
       add(real, v);
-      console.log("COZ", p.name, "->", real, v);
       ctx.send(ws, { t: "modOk", msg: "Sent " + v + " COZ Coins to " + real });
     }
   }
