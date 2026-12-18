@@ -207,7 +207,34 @@ function isModN(name) {
   return !!q && isMod(name) && (!STRICT || q.verified);
 }
 
+const coz = require("./coz")({ players, send, sendTo, isModN, known, dataDir: DATA_DIR });
 const vote = require("./vote")({ players, send, isModN, dataDir: DATA_DIR });
+
+setInterval(() => {
+  const now = Date.now();
+  const mt = tour.match;
+  if (mt) {
+    Array.from(mt.alive).forEach((n) => {
+      const last = mt.moved.get(n) || mt.startAt;
+      if (now - last > 45000) {
+        sendTo(n, { t: "tourKicked", by: "inactive" });
+        tourDeath(n, 0);
+      }
+    });
+  } else {
+    let changed = false;
+    for (let i = 0; i < TOUR_SLOTS; i++) {
+      const n = tour.players[i];
+      const q = n ? players.get(n) : null;
+      if (n && (!q || now - (q.lastAct || now) > 180000)) {
+        tour.players[i] = null;
+        if (q) sendTo(n, { t: "tourKicked", by: "inactive" });
+        changed = true;
+      }
+    }
+    if (changed) broadcastTour();
+  }
+}, 2000);
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
@@ -378,6 +405,7 @@ function tourEndCheck() {
   tour.match = null;
   tour.started = false;
   if (winner) {
+    coz.add(winner, coz.TOUR_COINS);
     players.forEach((q) => send(q.ws, { t: "announce", text: "Tournament winner: " + winner, by: "Tournament" }));
   }
   broadcastTour();
@@ -532,6 +560,7 @@ wss.on("connection", (ws) => {
         if (reqs) reqs.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
         send(ws, tourPayload());
         vote.onLogin(pl);
+        coz.onLogin(pl);
         send(ws, { t: "ghist", list: gHist });
       });
       return;
@@ -542,6 +571,7 @@ wss.on("connection", (ws) => {
     if (!p || p.ws !== ws) return;
     p.last = Date.now();
     const now = Date.now();
+    p.lastAct = now;
 
     switch (m.t) {
       case "busy":
@@ -737,6 +767,9 @@ wss.on("connection", (ws) => {
         const otherName = r.host === me ? r.guest : r.host;
         const other = otherName ? players.get(otherName) : null;
         if (!guard.relayOk(p, other, m.data, now)) break;
+        if (m.data && m.data.k === "pos") {
+          m.data.au = p.aura ? 1 : 0;
+        }
         p.active = true;
         if (otherName) sendTo(otherName, { t: "relay", data: m.data });
         break;
@@ -993,7 +1026,7 @@ wss.on("connection", (ws) => {
         const specs = tour.mods.filter((n) => n && players.has(n));
         tour.match = {
           names: new Set(list), alive: new Set(list), specs: new Set(specs),
-          pos: new Map(), mv: new Map(), hitAt: new Map()
+          pos: new Map(), mv: new Map(), hitAt: new Map(), moved: new Map(), pose: new Map(), startAt: Date.now()
         };
         tour.started = true;
         list.forEach((n, i) => {
@@ -1030,6 +1063,13 @@ wss.on("connection", (ws) => {
         if (!mt || !mt.alive.has(me) || !m.d) break;
         if (!guard.moveOk(mt.mv.get(me), m.d, now)) break;
         mt.mv.set(me, { x: m.d.x, z: m.d.z, f: m.d.f, t: now });
+        m.d.au = p.aura ? 1 : 0;
+        const lp = mt.pose.get(me);
+        if (!lp || Math.abs(m.d.x - lp.x) > 0.05 || Math.abs(m.d.z - lp.z) > 0.05
+          || Math.abs((m.d.yw || 0) - (lp.yw || 0)) > 0.02) {
+          mt.moved.set(me, now);
+          mt.pose.set(me, { x: m.d.x, z: m.d.z, yw: m.d.yw || 0 });
+        }
         mt.pos.set(me, m.d);
         p.active = true;
         break;
@@ -1051,7 +1091,7 @@ wss.on("connection", (ws) => {
         } else if (m.ev === "pad") {
           tourSend(mt, { t: "tEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z }, me);
         } else if (m.ev === "smoke") {
-          tourSend(mt, { t: "tEvt", ev: "smoke", from: me, x: m.x, y: m.y, z: m.z }, me);
+          tourSend(mt, { t: "tEvt", ev: "smoke", from: me, sx: m.sx, sy: m.sy, sz: m.sz, vx: m.vx, vy: m.vy, vz: m.vz }, me);
         } else if (m.ev === "shot") {
           const a = mt.pos.get(me);
           const msg = { t: "tEvt", ev: "shot", from: me, g: Number(m.g) || 0 };
@@ -1122,6 +1162,7 @@ wss.on("connection", (ws) => {
         }
         if (!guard.moveOk(v.mv, m.d, now)) break;
         v.mv = { x: m.d.x, z: m.d.z, f: m.d.f, t: now };
+        m.d.au = p.aura ? 1 : 0;
         v.pos = m.d;
         p.active = true;
         break;
@@ -1165,7 +1206,7 @@ wss.on("connection", (ws) => {
           });
         } else if (m.ev === "smoke" && !mine.dead) {
           room.forEach((x, n) => {
-            if (n !== me) sendTo(n, { t: "fEvt", ev: "smoke", from: me, x: m.x, y: m.y, z: m.z });
+            if (n !== me) sendTo(n, { t: "fEvt", ev: "smoke", from: me, sx: m.sx, sy: m.sy, sz: m.sz, vx: m.vx, vy: m.vy, vz: m.vz });
           });
         } else if (m.ev === "shot" && !mine.dead) {
           const gun = Math.max(0, Math.min(3, Number(m.g) || 0));
@@ -1188,6 +1229,13 @@ wss.on("connection", (ws) => {
       case "ffaLeave":
         ffaLeave(me);
         p.inGame = false;
+        break;
+
+      case "cozGet":
+      case "auraSpin":
+      case "cozCode":
+      case "cozSend":
+        coz.handle(p, m, ws);
         break;
 
       case "voteGet":
