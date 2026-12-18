@@ -12,12 +12,7 @@ module.exports = function (ctx) {
   try {
     const raw = fs.readFileSync(file, "utf8");
     const o = JSON.parse(raw);
-    if (o && o._v === V && o.u) {
-      db = o;
-    } else {
-      fs.writeFileSync(file + ".bak" + Date.now(), raw);
-      fs.writeFileSync(file, JSON.stringify(db));
-    }
+    if (o && o._v === V && o.u) db = o;
   } catch (e) {}
   let timer = null;
 
@@ -34,14 +29,15 @@ module.exports = function (ctx) {
 
   function rec(name) {
     const k = String(name).toLowerCase();
-    if (!db.u[k]) db.u[k] = { n: name, c: 0, a: false, s: crypto.randomInt(8), e: [] };
+    if (!db.u[k]) db.u[k] = { n: name, c: 0, a: false, o: true, s: crypto.randomInt(8), e: [] };
+    if (db.u[k].o === undefined) db.u[k].o = true;
     return db.u[k];
   }
 
   function view(name) {
     const r = db.u[String(name).toLowerCase()];
-    if (!r) return { t: "coz", coins: 0, aura: false, slot: -1, empties: [] };
-    return { t: "coz", coins: r.c, aura: r.a, slot: r.a ? r.s : -1, empties: r.e };
+    if (!r) return { t: "coz", coins: 0, aura: false, on: true, slot: -1, empties: [] };
+    return { t: "coz", coins: r.c, aura: r.a, on: r.o !== false, slot: r.a ? r.s : -1, empties: r.e };
   }
 
   function push(name) {
@@ -50,7 +46,7 @@ module.exports = function (ctx) {
 
   function auraOf(name) {
     const r = db.u[String(name).toLowerCase()];
-    return !!(r && r.a);
+    return !!(r && r.a && r.o !== false);
   }
 
   function add(name, n) {
@@ -70,6 +66,14 @@ module.exports = function (ctx) {
     const now = Date.now();
     if (m.t === "cozGet") {
       ctx.send(ws, view(p.name));
+    } else if (m.t === "auraToggle") {
+      if (now - (p.lastTog || 0) < 400) return;
+      p.lastTog = now;
+      const r = rec(p.name);
+      r.o = !!m.on;
+      p.aura = r.a && r.o;
+      save();
+      push(p.name);
     } else if (m.t === "auraSpin") {
       if (now - (p.lastSpin || 0) < 1500) return;
       p.lastSpin = now;
@@ -92,7 +96,7 @@ module.exports = function (ctx) {
       if (win) {
         slot = r.s;
         r.a = true;
-        p.aura = true;
+        p.aura = r.o !== false;
       } else {
         slot = left[crypto.randomInt(left.length)];
         r.e.push(slot);
