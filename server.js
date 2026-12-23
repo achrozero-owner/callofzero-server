@@ -223,6 +223,7 @@ function isModN(name) {
 }
 
 const vote = require("./vote")({ players, send, isModN, dataDir: DATA_DIR });
+const redeem = require("./redeem")({ dataDir: DATA_DIR, send });
 
 setInterval(() => {
   const now = Date.now();
@@ -581,6 +582,7 @@ wss.on("connection", (ws) => {
         if (reqs) reqs.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
         send(ws, tourPayload());
         vote.onLogin(pl);
+        redeem.onLogin(pl);
         send(ws, { t: "ghist", list: gHist });
       });
       return;
@@ -594,6 +596,10 @@ wss.on("connection", (ws) => {
     p.lastAct = now;
 
     switch (m.t) {
+      case "redeem":
+        redeem.handle(p, m, ws);
+        break;
+
       case "busy":
         p.busy = !!m.on;
         break;
