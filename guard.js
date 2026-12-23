@@ -25,7 +25,8 @@ const MAX_VSPEED = 38;
 
 const nameToUid = new Map();
 const uidToName = new Map();
-const devToUid = new Map();
+const DEVICE_MAX = Number(process.env.DEVICE_MAX || 2);
+const devToUids = new Map();
 const uidBans = new Map();
 
 function readJson(file) {
@@ -39,8 +40,7 @@ function readJson(file) {
 function save(file, map) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    const o = {};
-    map.forEach((v, k) => { o[k] = v; });
+    const o = Object.fromEntries(map);
     fs.writeFileSync(file, JSON.stringify(o));
   } catch (e) {}
 }
@@ -48,8 +48,6 @@ function save(file, map) {
 (function load() {
   const a = readJson(ID_FILE);
   if (a) Object.keys(a).forEach((k) => { nameToUid.set(k, a[k]); uidToName.set(a[k], k); });
-  const d = readJson(DEV_FILE);
-  if (d) Object.keys(d).forEach((k) => devToUid.set(k, d[k]));
   const b = readJson(UBAN_FILE);
   if (b) Object.keys(b).forEach((k) => uidBans.set(k, b[k]));
 })();
@@ -98,17 +96,21 @@ function bindName(name, uid) {
   return true;
 }
 
-const ONE_PER_DEVICE = process.env.ONE_PER_DEVICE === "1";
+function loadDevMulti() {
+  const d = readJson(DEV_FILE);
+  if (d) Object.keys(d).forEach((k) => devToUids.set(k, Array.isArray(d[k]) ? d[k] : [d[k]]));
+}
+loadDevMulti();
 
 function bindDevice(dev, uid, name) {
-  if (!ONE_PER_DEVICE || !dev || dev.length < 16 || DEV_EXEMPT.has(name.toLowerCase())) return true;
-  const cur = devToUid.get(dev);
-  if (cur && cur !== uid) return false;
-  if (!cur) {
-    devToUid.set(dev, uid);
-    save(DEV_FILE, devToUid);
-  }
-  return true;
+  if (!dev || dev.length < 16 || DEV_EXEMPT.has(name.toLowerCase())) return { ok: true };
+  const list = devToUids.get(dev) || [];
+  if (list.includes(uid)) return { ok: true };
+  if (list.length >= DEVICE_MAX) return { ok: false, limit: true };
+  list.push(uid);
+  devToUids.set(dev, list);
+  save(DEV_FILE, devToUids);
+  return { ok: true };
 }
 
 function initTrust(verified, flags) {
@@ -132,7 +134,11 @@ function checkLogin(m, name, cb) {
     }
     if (uidBans.has(uid)) { cb({ ok: false, banned: true, reason: uidBans.get(uid), msg: "Banned" }); return; }
     if (!bindName(name, uid)) { cb({ ok: false, msg: "Account name mismatch" }); return; }
-    if (!bindDevice(dev, uid, name)) { cb({ ok: false, msg: "Only one account is allowed per device" }); return; }
+    const dr = bindDevice(dev, uid, name);
+    if (!dr.ok) {
+      cb({ ok: false, limit: true, msg: "Maximum of 2 accounts per device." });
+      return;
+    }
     cb({ ok: true, verified: true, uid, flags, trust: initTrust(true, flags) });
   });
 }
