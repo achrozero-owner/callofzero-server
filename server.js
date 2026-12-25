@@ -46,8 +46,6 @@ const FFA_MAX = 12;
 const KILL_PTS = 15;
 const HEAD_PTS = 20;
 const WIN_PTS = 50;
-const NAMEPLATE_VER = Number(process.env.NAMEPLATE_VER || 6);
-const SCORE_VER = 3;
 
 const players = new Map();
 const rooms = new Map();
@@ -105,7 +103,8 @@ function loadAll() {
       fs.renameSync(OLD_SCORE_FILE, path.join(DATA_DIR, "scores_old_" + Date.now() + ".json"));
     }
   } catch (e) {}
-  loadScores();
+  const sc = readJson(SCORE_FILE);
+  if (sc) Object.keys(sc).forEach((k) => scores.set(k, sc[k]));
 }
 loadAll();
 
@@ -132,23 +131,9 @@ function saveLow() {
 }
 
 let scoreTimer = null;
-function loadScores() {
-  const sc = readJson(SCORE_FILE);
-  if (sc && sc._v === SCORE_VER && sc.s) {
-    Object.keys(sc.s).forEach((k) => scores.set(k, sc.s[k]));
-  } else {
-    if (sc) {
-      try {
-        fs.writeFileSync(SCORE_FILE + ".bak" + Date.now(), JSON.stringify(sc));
-      } catch (e) {}
-    }
-    flushScores();
-  }
-}
-
 function flushScores() {
-  const o = { _v: SCORE_VER, s: {} };
-  scores.forEach((v, k) => { o.s[k] = v; });
+  const o = {};
+  scores.forEach((v, k) => { o[k] = v; });
   writeJson(SCORE_FILE, o);
 }
 function saveScores() {
@@ -222,8 +207,8 @@ function isModN(name) {
   return !!q && isMod(name) && (!STRICT || q.verified);
 }
 
+const coz = require("./coz")({ players, send, sendTo, isModN, known, dataDir: DATA_DIR });
 const vote = require("./vote")({ players, send, isModN, dataDir: DATA_DIR });
-const redeem = require("./redeem")({ dataDir: DATA_DIR, send });
 
 setInterval(() => {
   const now = Date.now();
@@ -288,9 +273,7 @@ function notifyFriends(name) {
 }
 
 function roomState(r) {
-  return {
-    t: "room", host: r.host, guest: r.guest || "", guestReady: r.guestReady,
-  };
+  return { t: "room", host: r.host, guest: r.guest || "", guestReady: r.guestReady };
 }
 
 function broadcastRoom(r) {
@@ -422,6 +405,7 @@ function tourEndCheck() {
   tour.match = null;
   tour.started = false;
   if (winner) {
+    coz.add(winner, coz.TOUR_COINS);
     players.forEach((q) => send(q.ws, { t: "announce", text: "Tournament winner: " + winner, by: "Tournament" }));
   }
   broadcastTour();
@@ -433,11 +417,6 @@ function tourDeath(name, fx) {
   mt.alive.delete(name);
   mt.pos.delete(name);
   mt.specs.add(name);
-  const lh = mt.lastHit.get(name);
-  if (lh && Date.now() - lh.t < 5000) {
-    sendTo(lh.by, { t: "tEvt", ev: "kill", v: name });
-    sendTo(name, { t: "tEvt", ev: "killedBy", from: lh.by });
-  }
   tourSend(mt, { t: "tEvt", ev: "died", from: name, fx: fx || 0 }, name);
   tourEndCheck();
 }
@@ -563,7 +542,6 @@ wss.on("connection", (ws) => {
         }
         const pl = {
           ws, name: real, uid: res.uid || "", verified: !!res.verified, trust: res.trust,
-          ver: Number(m.v) || 0,
           room: null, busy: false, inGame: false, lastInvite: 0, last: Date.now(),
           active: false, ffa: -1, lastChat: 0, lastPos: null, mv: null, lastHitAt: 0, perfect: 0
         };
@@ -582,7 +560,7 @@ wss.on("connection", (ws) => {
         if (reqs) reqs.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
         send(ws, tourPayload());
         vote.onLogin(pl);
-        redeem.onLogin(pl);
+        coz.onLogin(pl);
         send(ws, { t: "ghist", list: gHist });
       });
       return;
@@ -596,10 +574,6 @@ wss.on("connection", (ws) => {
     p.lastAct = now;
 
     switch (m.t) {
-      case "redeem":
-        redeem.handle(p, m, ws);
-        break;
-
       case "busy":
         p.busy = !!m.on;
         break;
@@ -793,6 +767,9 @@ wss.on("connection", (ws) => {
         const otherName = r.host === me ? r.guest : r.host;
         const other = otherName ? players.get(otherName) : null;
         if (!guard.relayOk(p, other, m.data, now)) break;
+        if (m.data && m.data.k === "pos") {
+          m.data.au = p.aura ? 1 : 0;
+        }
         p.active = true;
         if (otherName) sendTo(otherName, { t: "relay", data: m.data });
         break;
@@ -1049,7 +1026,7 @@ wss.on("connection", (ws) => {
         const specs = tour.mods.filter((n) => n && players.has(n));
         tour.match = {
           names: new Set(list), alive: new Set(list), specs: new Set(specs),
-          pos: new Map(), mv: new Map(), hitAt: new Map(), lastHit: new Map(), moved: new Map(), pose: new Map(), startAt: Date.now()
+          pos: new Map(), mv: new Map(), hitAt: new Map(), moved: new Map(), pose: new Map(), startAt: Date.now()
         };
         tour.started = true;
         list.forEach((n, i) => {
@@ -1086,6 +1063,7 @@ wss.on("connection", (ws) => {
         if (!mt || !mt.alive.has(me) || !m.d) break;
         if (!guard.moveOk(mt.mv.get(me), m.d, now)) break;
         mt.mv.set(me, { x: m.d.x, z: m.d.z, f: m.d.f, t: now });
+        m.d.au = p.aura ? 1 : 0;
         const lp = mt.pose.get(me);
         if (!lp || Math.abs(m.d.x - lp.x) > 0.05 || Math.abs(m.d.z - lp.z) > 0.05
           || Math.abs((m.d.yw || 0) - (lp.yw || 0)) > 0.02) {
@@ -1107,7 +1085,6 @@ wss.on("connection", (ws) => {
           const dmg = Number(m.dmg) || 0;
           if (!guard.hitOk(A, { pos: mt.pos.get(to) }, dmg, now)) break;
           mt.hitAt.set(me, A.lastHitAt);
-          mt.lastHit.set(to, { by: me, t: now });
           sendTo(to, { t: "tEvt", ev: "hit", from: me, dmg });
         } else if (m.ev === "died") {
           tourDeath(me, Number(m.fx) || 0);
@@ -1185,6 +1162,7 @@ wss.on("connection", (ws) => {
         }
         if (!guard.moveOk(v.mv, m.d, now)) break;
         v.mv = { x: m.d.x, z: m.d.z, f: m.d.f, t: now };
+        m.d.au = p.aura ? 1 : 0;
         v.pos = m.d;
         p.active = true;
         break;
@@ -1219,9 +1197,8 @@ wss.on("connection", (ws) => {
             const kv = room.get(lh.by);
             kv.kills++;
             const pts = lh.head ? HEAD_PTS : KILL_PTS;
-            sendTo(lh.by, { t: "fKill", k: kv.kills, pts, gun: lh.gun, v: me,
+            sendTo(lh.by, { t: "fKill", k: kv.kills, pts, gun: lh.gun,
               total: addScore(lh.by, pts, lh.gun) });
-            sendTo(me, { t: "fEvt", ev: "killedBy", from: lh.by });
           }
         } else if (m.ev === "pad" && !mine.dead) {
           room.forEach((x, n) => {
@@ -1254,6 +1231,12 @@ wss.on("connection", (ws) => {
         p.inGame = false;
         break;
 
+      case "cozGet":
+      case "auraSpin":
+      case "cozCode":
+      case "cozSend":
+        coz.handle(p, m, ws);
+        break;
 
       case "voteGet":
       case "voteMode":
