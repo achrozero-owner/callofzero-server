@@ -152,11 +152,12 @@ function addScore(name, pts, gun) {
   const real = known.get(String(name).toLowerCase()) || name;
   let o = scores.get(real);
   if (!o) {
-    o = { t: 0, w: [0, 0, 0, 0] };
+    o = { t: 0, w: [0, 0, 0, 0, 0] };
     scores.set(real, o);
   }
   o.t += pts;
-  if (gun >= 0 && gun <= 3) o.w[gun] += pts;
+  while (o.w.length < 5) o.w.push(0);
+  if (gun >= 0 && gun <= 4) o.w[gun] += pts;
   saveScores();
   return o.t;
 }
@@ -861,7 +862,7 @@ wss.on("connection", (ws) => {
         break;
 
       case "lbGet": {
-        const gun = Number.isInteger(m.gun) ? Math.max(0, Math.min(3, m.gun)) : 0;
+        const gun = Number.isInteger(m.gun) ? Math.max(0, Math.min(4, m.gun)) : 0;
         const list = leaderboardList(gun);
         const idx = list.findIndex((x) => x.n === me);
         send(ws, {
@@ -1201,8 +1202,9 @@ wss.on("connection", (ws) => {
             if (n !== me) sendTo(n, { t: "fEvt", ev: "smoke", from: me, sx: m.sx, sy: m.sy, sz: m.sz, vx: m.vx, vy: m.vy, vz: m.vz });
           });
         } else if (m.ev === "shot" && !mine.dead) {
-          const gun = Math.max(0, Math.min(3, Number(m.g) || 0));
-          if (now - mine.lastShot < guard.GUNS[gun].rate * 600) break;
+          const gun = Math.max(0, Math.min(4, Number(m.g) || 0));
+          const gdef = guard.GUNS[gun] || guard.GUNS[1] || { rate: 0.9 };
+          if (now - mine.lastShot < gdef.rate * 600) break;
           mine.lastShot = now;
           const a = mine.pos;
           room.forEach((x, n) => {
