@@ -70,6 +70,27 @@ const tour = {
   match: null
 };
 
+function writeJsonAsync(file, obj) {
+  let data;
+  try {
+    data = JSON.stringify(obj);
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  } catch (e) {
+    console.log("save failed", file, e.message);
+    return;
+  }
+  const tmp = file + ".tmp";
+  fs.writeFile(tmp, data, (err) => {
+    if (err) {
+      console.log("save failed", file, err.message);
+      return;
+    }
+    fs.rename(tmp, file, (err2) => {
+      if (err2) console.log("save failed", file, err2.message);
+    });
+  });
+}
+
 function writeJson(file, obj) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -116,8 +137,8 @@ function saveSocial() {
     const out = { known: Array.from(known.values()), friends: {}, reqs: {} };
     friends.forEach((v, k) => { out.friends[k] = Array.from(v); });
     friendReqs.forEach((v, k) => { out.reqs[k] = Array.from(v); });
-    writeJson(SOCIAL_FILE, out);
-  }, 1500);
+    writeJsonAsync(SOCIAL_FILE, out);
+  }, 3000);
 }
 
 function saveBans() {
@@ -131,20 +152,21 @@ function saveLow() {
 }
 
 let scoreTimer = null;
-function flushScores() {
+function flushScores(sync) {
   const o = {};
   scores.forEach((v, k) => { o[k] = v; });
-  writeJson(SCORE_FILE, o);
+  if (sync) writeJson(SCORE_FILE, o);
+  else writeJsonAsync(SCORE_FILE, o);
 }
 function saveScores() {
   if (scoreTimer) return;
   scoreTimer = setTimeout(() => {
     scoreTimer = null;
-    flushScores();
-  }, 1500);
+    flushScores(false);
+  }, 5000);
 }
 process.on("SIGTERM", () => {
-  flushScores();
+  flushScores(true);
   process.exit(0);
 });
 
@@ -168,22 +190,51 @@ function scoreOf(name, gun) {
   return gun < 0 ? o.t : o.w[gun] || 0;
 }
 
+const lbCache = new Map();
+const LB_TTL = 4000;
+
 function leaderboardList(gun) {
+  const nowMs = Date.now();
+  const cached = lbCache.get(gun);
+  if (cached && nowMs - cached.at < LB_TTL) return cached.list;
   const arr = [];
   scores.forEach((o, k) => {
     const s = gun < 0 ? o.t : o.w[gun] || 0;
     if (s > 0) arr.push({ n: k, s });
   });
   arr.sort((a, b) => b.s - a.s || a.n.localeCompare(b.n));
+  lbCache.set(gun, { at: nowMs, list: arr });
   return arr;
 }
 
 function fetchText(url, cb) {
-  https.get(url, (res) => {
-    let data = "";
-    res.on("data", (c) => (data += c));
-    res.on("end", () => cb(res.statusCode === 200 ? data : null));
-  }).on("error", () => cb(null));
+  let done = false;
+  const finish = (v) => {
+    if (done) return;
+    done = true;
+    cb(v);
+  };
+  let req;
+  try {
+    req = https.get(url, (res) => {
+      let data = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => {
+        data += c;
+        if (data.length > 200000) req.destroy();
+      });
+      res.on("end", () => finish(res.statusCode === 200 ? data : null));
+      res.on("error", () => finish(null));
+    });
+  } catch (e) {
+    finish(null);
+    return;
+  }
+  req.setTimeout(8000, () => {
+    req.destroy();
+    finish(null);
+  });
+  req.on("error", () => finish(null));
 }
 
 function refreshModerators() {
@@ -241,10 +292,33 @@ const server = http.createServer((req, res) => {
   res.end("Call Of Zero server OK");
 });
 
-const wss = new WebSocketServer({ server, perMessageDeflate: false });
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+
+const wss = new WebSocketServer({ server, perMessageDeflate: false, maxPayload: 131072 });
+
+const MAX_BUFFER = 1024 * 1024;
+const DROP_BUFFER = 131072;
+
+function sendRaw(ws, str, droppable) {
+  if (!ws || ws.readyState !== 1) return;
+  const b = ws.bufferedAmount;
+  if (b > MAX_BUFFER) {
+    try { ws.terminate(); } catch (e) {}
+    return;
+  }
+  if (droppable && b > DROP_BUFFER) return;
+  ws.send(str);
+}
 
 function send(ws, obj) {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+  if (!ws || ws.readyState !== 1) return;
+  sendRaw(ws, JSON.stringify(obj), false);
+}
+
+function broadcast(obj) {
+  const str = JSON.stringify(obj);
+  players.forEach((q) => sendRaw(q.ws, str, false));
 }
 
 function sendTo(name, obj) {
@@ -405,7 +479,7 @@ function tourEndCheck() {
   tour.match = null;
   tour.started = false;
   if (winner) {
-    players.forEach((q) => send(q.ws, { t: "announce", text: "Tournament winner: " + winner, by: "Tournament" }));
+    broadcast({ t: "announce", text: "Tournament winner: " + winner, by: "Tournament" });
   }
   broadcastTour();
 }
@@ -445,7 +519,7 @@ setInterval(() => {
     const msg = JSON.stringify({ t: "tSnap", p: arr });
     new Set([...mt.alive, ...mt.specs]).forEach((n) => {
       const q = players.get(n);
-      if (q && q.ws.readyState === 1) q.ws.send(msg);
+      if (q) sendRaw(q.ws, msg, true);
     });
   }
   for (let m = 0; m < 2; m++) {
@@ -463,7 +537,7 @@ setInterval(() => {
     const msg = JSON.stringify({ t: "fSnap", p: arr });
     room.forEach((v, n) => {
       const q = players.get(n);
-      if (q && q.ws.readyState === 1) q.ws.send(msg);
+      if (q) sendRaw(q.ws, msg, true);
     });
   }
 }, 100);
@@ -481,9 +555,13 @@ wss.on("connection", (ws) => {
   let me = null;
   let tokens = 120;
   let lastT = Date.now();
+  ws.isAlive = true;
+  ws.on("pong", () => { ws.isAlive = true; });
+  ws.on("error", () => {});
   if (ws._socket && ws._socket.setNoDelay) ws._socket.setNoDelay(true);
 
-  ws.on("message", (raw) => {
+  const onMessage = (raw) => {
+    ws.isAlive = true;
     const nowT = Date.now();
     tokens = Math.min(120, tokens + (nowT - lastT) * 0.08);
     lastT = nowT;
@@ -508,13 +586,26 @@ wss.on("connection", (ws) => {
     }
 
     if (m.t === "login") {
-      if (me) return;
+      if (me || ws.loggingIn) return;
       const name = guard.sanitizeName(m.name);
       if (name.length < 3) {
         send(ws, { t: "error", msg: "Bad username" });
         return;
       }
+      ws.loggingIn = true;
+      let answered = false;
+      const loginTimer = setTimeout(() => {
+        if (answered) return;
+        answered = true;
+        ws.loggingIn = false;
+        send(ws, { t: "error", msg: "Login timed out, please try again" });
+        setTimeout(() => { try { ws.close(); } catch (e) {} }, 400);
+      }, 8000);
       guard.checkLogin(m, name, (res) => {
+        if (answered) return;
+        answered = true;
+        clearTimeout(loginTimer);
+        ws.loggingIn = false;
         if (ws.readyState !== 1 || me) return;
         const lower = name.toLowerCase();
         const nb = bans.get(lower);
@@ -852,8 +943,7 @@ wss.on("connection", (ws) => {
         const mod = isModN(me);
         gHist.push({ f: me, t: text, m: mod });
         if (gHist.length > 40) gHist.shift();
-        const msg = { t: "gmsg", from: me, text, m: mod };
-        players.forEach((q) => send(q.ws, msg));
+        broadcast({ t: "gmsg", from: me, text, m: mod });
         break;
       }
 
@@ -937,7 +1027,7 @@ wss.on("connection", (ws) => {
         if (!isModN(me)) break;
         const text = String(m.text || "").trim().slice(0, 160);
         if (text.length === 0) break;
-        players.forEach((q) => send(q.ws, { t: "announce", text, by: me }));
+        broadcast({ t: "announce", text, by: me });
         send(ws, { t: "modOk", msg: "Announcement sent" });
         break;
       }
@@ -1235,6 +1325,14 @@ wss.on("connection", (ws) => {
       default:
         break;
     }
+  };
+
+  ws.on("message", (raw) => {
+    try {
+      onMessage(raw);
+    } catch (e) {
+      console.log("message error", e && e.stack);
+    }
   });
 
   ws.on("close", () => {
@@ -1256,9 +1354,15 @@ wss.on("connection", (ws) => {
 
 setInterval(() => {
   wss.clients.forEach((c) => {
-    if (c.readyState === 1) c.ping();
+    if (c.readyState !== 1) return;
+    if (c.isAlive === false) {
+      try { c.terminate(); } catch (e) {}
+      return;
+    }
+    c.isAlive = false;
+    try { c.ping(); } catch (e) {}
   });
-}, 25000);
+}, 20000);
 
 server.listen(PORT, () => {
   console.log("Server running on port " + PORT + ", moderators loaded: " + modSet.size);
