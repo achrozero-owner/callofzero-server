@@ -152,12 +152,11 @@ function addScore(name, pts, gun) {
   const real = known.get(String(name).toLowerCase()) || name;
   let o = scores.get(real);
   if (!o) {
-    o = { t: 0, w: [0, 0, 0, 0, 0] };
+    o = { t: 0, w: [0, 0, 0, 0] };
     scores.set(real, o);
   }
   o.t += pts;
-  while (o.w.length < 5) o.w.push(0);
-  if (gun >= 0 && gun <= 4) o.w[gun] += pts;
+  if (gun >= 0 && gun <= 3) o.w[gun] += pts;
   saveScores();
   return o.t;
 }
@@ -208,6 +207,7 @@ function isModN(name) {
   return !!q && isMod(name) && (!STRICT || q.verified);
 }
 
+const coz = require("./coz")({ players, send, sendTo, isModN, known, dataDir: DATA_DIR });
 const vote = require("./vote")({ players, send, isModN, dataDir: DATA_DIR });
 
 setInterval(() => {
@@ -405,6 +405,7 @@ function tourEndCheck() {
   tour.match = null;
   tour.started = false;
   if (winner) {
+    coz.add(winner, coz.TOUR_COINS);
     players.forEach((q) => send(q.ws, { t: "announce", text: "Tournament winner: " + winner, by: "Tournament" }));
   }
   broadcastTour();
@@ -559,6 +560,7 @@ wss.on("connection", (ws) => {
         if (reqs) reqs.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
         send(ws, tourPayload());
         vote.onLogin(pl);
+        coz.onLogin(pl);
         send(ws, { t: "ghist", list: gHist });
       });
       return;
@@ -765,6 +767,9 @@ wss.on("connection", (ws) => {
         const otherName = r.host === me ? r.guest : r.host;
         const other = otherName ? players.get(otherName) : null;
         if (!guard.relayOk(p, other, m.data, now)) break;
+        if (m.data && m.data.k === "pos") {
+          m.data.au = p.aura ? 1 : 0;
+        }
         p.active = true;
         if (otherName) sendTo(otherName, { t: "relay", data: m.data });
         break;
@@ -862,7 +867,7 @@ wss.on("connection", (ws) => {
         break;
 
       case "lbGet": {
-        const gun = Number.isInteger(m.gun) ? Math.max(0, Math.min(4, m.gun)) : 0;
+        const gun = Number.isInteger(m.gun) ? Math.max(0, Math.min(3, m.gun)) : 0;
         const list = leaderboardList(gun);
         const idx = list.findIndex((x) => x.n === me);
         send(ws, {
@@ -1058,6 +1063,7 @@ wss.on("connection", (ws) => {
         if (!mt || !mt.alive.has(me) || !m.d) break;
         if (!guard.moveOk(mt.mv.get(me), m.d, now)) break;
         mt.mv.set(me, { x: m.d.x, z: m.d.z, f: m.d.f, t: now });
+        m.d.au = p.aura ? 1 : 0;
         const lp = mt.pose.get(me);
         if (!lp || Math.abs(m.d.x - lp.x) > 0.05 || Math.abs(m.d.z - lp.z) > 0.05
           || Math.abs((m.d.yw || 0) - (lp.yw || 0)) > 0.02) {
@@ -1156,6 +1162,7 @@ wss.on("connection", (ws) => {
         }
         if (!guard.moveOk(v.mv, m.d, now)) break;
         v.mv = { x: m.d.x, z: m.d.z, f: m.d.f, t: now };
+        m.d.au = p.aura ? 1 : 0;
         v.pos = m.d;
         p.active = true;
         break;
@@ -1202,9 +1209,8 @@ wss.on("connection", (ws) => {
             if (n !== me) sendTo(n, { t: "fEvt", ev: "smoke", from: me, sx: m.sx, sy: m.sy, sz: m.sz, vx: m.vx, vy: m.vy, vz: m.vz });
           });
         } else if (m.ev === "shot" && !mine.dead) {
-          const gun = Math.max(0, Math.min(4, Number(m.g) || 0));
-          const gdef = guard.GUNS[gun] || guard.GUNS[1] || { rate: 0.9 };
-          if (now - mine.lastShot < gdef.rate * 600) break;
+          const gun = Math.max(0, Math.min(3, Number(m.g) || 0));
+          if (now - mine.lastShot < guard.GUNS[gun].rate * 600) break;
           mine.lastShot = now;
           const a = mine.pos;
           room.forEach((x, n) => {
@@ -1223,6 +1229,13 @@ wss.on("connection", (ws) => {
       case "ffaLeave":
         ffaLeave(me);
         p.inGame = false;
+        break;
+
+      case "cozGet":
+      case "auraSpin":
+      case "cozCode":
+      case "cozSend":
+        coz.handle(p, m, ws);
         break;
 
       case "voteGet":
