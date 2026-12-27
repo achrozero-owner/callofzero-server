@@ -1,6 +1,6 @@
 {
-  "latestVersion": "6.0.0",
-  "versionCode": 6,
+  "latestVersion": "5.0.0",
+  "versionCode": 5,
   "minimumVersion": "5.0.0",
   "downloadUrl": "https://github.com/achrozero-owner/callofzero-server/releases/download/4.0.0/CallOfZero-V4.apk",
   "releaseNotes": "The official release of Call Of Zero V4. Originally built by AchroZero."
