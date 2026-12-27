@@ -1,5 +1,5 @@
 {
-  "latestVersion": "5.0.1",
+  "latestVersion": "6.0.1",
   "versionCode": 6,
   "minimumVersion": "1.0.0",
   "downloadUrl": "https://github.com/achrozero-owner/callofzero-server/releases/download/4.0.0/CallOfZero-V4.apk",
