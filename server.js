@@ -36,6 +36,9 @@ const BAN_FILE = path.join(DATA_DIR, "bans.json");
 const SCORE_FILE = path.join(DATA_DIR, "scores2.json");
 const OLD_SCORE_FILE = path.join(DATA_DIR, "scores.json");
 const LOW_FILE = path.join(DATA_DIR, "lowtex.json");
+const SKIN_FILE = path.join(DATA_DIR, "skins.json");
+const LOTUS_OFF = 25;
+const LOTUS_ON = 15;
 const INVITE_COOLDOWN = 3000;
 const MODERATOR_URL = process.env.MODERATOR_URL ||
   "https://raw.githubusercontent.com/achrozero-owner/callofzero-server/main/moderator.js";
@@ -56,6 +59,7 @@ const friendReqs = new Map();
 const bans = new Map();
 const scores = new Map();
 const lowSet = new Set();
+const skins = new Map();
 const queue = [];
 const gHist = [];
 let lastChatId = 0;
@@ -97,6 +101,8 @@ function loadAll() {
   }
   const b = readJson(BAN_FILE);
   if (b) Object.keys(b).forEach((k) => bans.set(k, b[k]));
+  const sk = readJson(SKIN_FILE);
+  if (sk) Object.keys(sk).forEach((k) => skins.set(k, sk[k]));
   const l = readJson(LOW_FILE);
   if (Array.isArray(l)) l.forEach((n) => lowSet.add(n));
   try {
@@ -144,6 +150,46 @@ function saveScores() {
     flushScores();
   }, 1500);
 }
+function saveSkins() {
+  writeJson(SKIN_FILE, Object.fromEntries(skins));
+}
+
+function skinOf(name) {
+  const key = String(name).toLowerCase();
+  let s = skins.get(key);
+  if (!s) {
+    s = { off: 0, on: 0, u: false };
+    skins.set(key, s);
+  }
+  return s;
+}
+
+function mergeSkin(name, m) {
+  const s = skinOf(name);
+  const off = Math.max(s.off, Math.min(LOTUS_OFF, Math.floor(Number(m.off)) || 0));
+  const on = Math.max(s.on, Math.min(LOTUS_ON, Math.floor(Number(m.on)) || 0));
+  const u = s.u || m.u === true;
+  if (off === s.off && on === s.on && u === s.u) return;
+  s.off = off;
+  s.on = on;
+  s.u = u;
+  saveSkins();
+}
+
+function sendSkins(p) {
+  const s = skinOf(p.name);
+  send(p.ws, { t: "skins", off: s.off, on: s.on, u: s.u });
+}
+
+function addSkinKill(name) {
+  const s = skinOf(name);
+  if (s.u || s.on >= LOTUS_ON) return;
+  s.on++;
+  saveSkins();
+  const p = players.get(name);
+  if (p) sendSkins(p);
+}
+
 process.on("SIGTERM", () => {
   flushScores();
   process.exit(0);
@@ -163,16 +209,21 @@ function addScore(name, pts, gun) {
   return o.t;
 }
 
+function gunScore(o, gun) {
+  if (gun < 0) return o.t;
+  if (gun === 1 || gun === 4) return (o.w[1] || 0) + (o.w[4] || 0);
+  return o.w[gun] || 0;
+}
+
 function scoreOf(name, gun) {
   const o = scores.get(name);
-  if (!o) return 0;
-  return gun < 0 ? o.t : o.w[gun] || 0;
+  return o ? gunScore(o, gun) : 0;
 }
 
 function leaderboardList(gun) {
   const arr = [];
   scores.forEach((o, k) => {
-    const s = gun < 0 ? o.t : o.w[gun] || 0;
+    const s = gunScore(o, gun);
     if (s > 0) arr.push({ n: k, s });
   });
   arr.sort((a, b) => b.s - a.s || a.n.localeCompare(b.n));
@@ -569,6 +620,7 @@ wss.on("connection", (ws) => {
         if (reqs) reqs.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
         send(ws, tourPayload());
         vote.onLogin(pl);
+        sendSkins(pl);
         send(ws, { t: "ghist", list: gHist.filter((x) => x.id > (Number(m.after) || 0)) });
       });
       return;
@@ -784,6 +836,7 @@ wss.on("connection", (ws) => {
           if (h && h.by === otherName && now - h.t < 5000) {
             const pts = h.head ? HEAD_PTS : KILL_PTS;
             sendTo(otherName, { t: "scoreAdd", pts, total: addScore(otherName, pts, h.gun) });
+            addSkinKill(otherName);
           }
         }
         if (otherName) sendTo(otherName, { t: "relay", data: m.data });
@@ -1213,6 +1266,7 @@ wss.on("connection", (ws) => {
             const pts = lh.head ? HEAD_PTS : KILL_PTS;
             sendTo(lh.by, { t: "fKill", k: kv.kills, pts, gun: lh.gun,
               total: addScore(lh.by, pts, lh.gun) });
+            addSkinKill(lh.by);
           }
         } else if (m.ev === "pad" && !mine.dead) {
           room.forEach((x, n) => {
@@ -1244,6 +1298,15 @@ wss.on("connection", (ws) => {
       case "ffaLeave":
         ffaLeave(me);
         p.inGame = false;
+        break;
+
+      case "skinGet":
+        sendSkins(p);
+        break;
+
+      case "skinSync":
+        if (!guard.enforcing() || p.verified) mergeSkin(me, m);
+        sendSkins(p);
         break;
 
       case "voteGet":
