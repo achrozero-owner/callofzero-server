@@ -18,8 +18,10 @@ const GUNS = [
   { rate: 0.30, maxDmg: 150, range: 50 },
   { rate: 0.90, maxDmg: 220, range: 450 },
   { rate: 0.90, maxDmg: 220, range: 450 },
-  { rate: 0.07, maxDmg: 45, range: 120 }
+  { rate: 0.07, maxDmg: 45, range: 120 },
+  { rate: 0.90, maxDmg: 220, range: 450 }
 ];
+const MELEE = { rate: 0.45, maxDmg: 60, range: 6 };
 const MAX_SPEED = 24;
 const MAX_VSPEED = 38;
 
@@ -173,8 +175,9 @@ function moveOk(prev, d, now) {
 
 function hitOk(a, t, dmg, now) {
   if (!a || !a.pos || !t || !t.pos) return false;
-  const gun = Math.max(0, Math.min(3, Number(a.pos.gn) || 0));
-  const G = GUNS[gun];
+  const gun = Math.max(0, Math.min(GUNS.length - 1, Number(a.pos.gn) || 0));
+  const G = a.pos.ml || (dmg === MELEE.maxDmg && t.pos && Math.hypot(t.pos.x - a.pos.x, t.pos.z - a.pos.z) <= MELEE.range)
+    ? MELEE : GUNS[gun];
   if (!(dmg > 0) || dmg > G.maxDmg) return false;
   if (now - (a.lastHitAt || 0) < G.rate * 700) return false;
   const dx = t.pos.x - a.pos.x;
@@ -202,7 +205,7 @@ function relayOk(p, other, data, now) {
     if (!isFinite(d.x) || !isFinite(d.z)) return false;
     if (!moveOk(p.mv, d, now)) return false;
     p.mv = { x: d.x, z: d.z, f: d.f, t: now };
-    p.lastPos = { x: d.x, z: d.z, f: d.f, yw: Number(data.yaw) || 0, gn: Number(data.gun) || 0 };
+    p.lastPos = { x: d.x, z: d.z, f: d.f, yw: Number(data.yaw) || 0, gn: Number(data.gun) || 0, ml: !!data.melee };
     return true;
   }
   if (data.k === "hit") {
