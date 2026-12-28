@@ -58,6 +58,7 @@ const scores = new Map();
 const lowSet = new Set();
 const queue = [];
 const gHist = [];
+let lastChatId = 0;
 const ffa = [new Map(), new Map()];
 
 let modSet = new Set(["achrozero"]);
@@ -243,8 +244,14 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ server, perMessageDeflate: false });
 
+const COMPAT = new Set(["relay", "fEvt", "tEvt", "fSnap", "tSnap"]);
+
+function legacy(obj) {
+  return JSON.stringify(obj, (k, v) => ((k === "gn" || k === "gun" || k === "g") && v === 4 ? 1 : v));
+}
+
 function send(ws, obj) {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+  if (ws && ws.readyState === 1) ws.send(!ws.v5 && COMPAT.has(obj.t) ? legacy(obj) : JSON.stringify(obj));
 }
 
 function sendTo(name, obj) {
@@ -443,9 +450,10 @@ setInterval(() => {
     const arr = [];
     mt.pos.forEach((d, n) => { d.n = n; arr.push(d); });
     const msg = JSON.stringify({ t: "tSnap", p: arr });
+    const old = legacy({ t: "tSnap", p: arr });
     new Set([...mt.alive, ...mt.specs]).forEach((n) => {
       const q = players.get(n);
-      if (q && q.ws.readyState === 1) q.ws.send(msg);
+      if (q && q.ws.readyState === 1) q.ws.send(q.ws.v5 ? msg : old);
     });
   }
   for (let m = 0; m < 2; m++) {
@@ -461,9 +469,10 @@ setInterval(() => {
     });
     if (arr.length === 0) continue;
     const msg = JSON.stringify({ t: "fSnap", p: arr });
+    const old = legacy({ t: "fSnap", p: arr });
     room.forEach((v, n) => {
       const q = players.get(n);
-      if (q && q.ws.readyState === 1) q.ws.send(msg);
+      if (q && q.ws.readyState === 1) q.ws.send(q.ws.v5 ? msg : old);
     });
   }
 }, 100);
@@ -514,6 +523,7 @@ wss.on("connection", (ws) => {
         send(ws, { t: "error", msg: "Bad username" });
         return;
       }
+      ws.v5 = Number(m.cv) >= 5;
       guard.checkLogin(m, name, (res) => {
         if (ws.readyState !== 1 || me) return;
         const lower = name.toLowerCase();
@@ -559,7 +569,7 @@ wss.on("connection", (ws) => {
         if (reqs) reqs.forEach((f) => send(ws, { t: "friendReq", from: f, live: false }));
         send(ws, tourPayload());
         vote.onLogin(pl);
-        send(ws, { t: "ghist", list: gHist });
+        send(ws, { t: "ghist", list: gHist.filter((x) => x.id > (Number(m.after) || 0)) });
       });
       return;
     }
@@ -766,6 +776,16 @@ wss.on("connection", (ws) => {
         const other = otherName ? players.get(otherName) : null;
         if (!guard.relayOk(p, other, m.data, now)) break;
         p.active = true;
+        if (other && m.data.k === "hit") {
+          other.duelHit = { by: me, t: now, head: !!m.data.head, gun: p.lastPos ? p.lastPos.gn : 0 };
+        } else if (other && m.data.k === "died") {
+          const h = p.duelHit;
+          p.duelHit = null;
+          if (h && h.by === otherName && now - h.t < 5000) {
+            const pts = h.head ? HEAD_PTS : KILL_PTS;
+            sendTo(otherName, { t: "scoreAdd", pts, total: addScore(otherName, pts, h.gun) });
+          }
+        }
         if (otherName) sendTo(otherName, { t: "relay", data: m.data });
         break;
       }
@@ -850,15 +870,16 @@ wss.on("connection", (ws) => {
         if (!text || now - p.lastChat < 700) break;
         p.lastChat = now;
         const mod = isModN(me);
-        gHist.push({ f: me, t: text, m: mod });
+        lastChatId = Math.max(now, lastChatId + 1);
+        gHist.push({ id: lastChatId, f: me, t: text, m: mod });
         if (gHist.length > 40) gHist.shift();
-        const msg = { t: "gmsg", from: me, text, m: mod };
+        const msg = { t: "gmsg", id: lastChatId, from: me, text, m: mod };
         players.forEach((q) => send(q.ws, msg));
         break;
       }
 
       case "gHist":
-        send(ws, { t: "ghist", list: gHist });
+        send(ws, { t: "ghist", list: gHist.filter((x) => x.id > (Number(m.after) || 0)) });
         break;
 
       case "lbGet": {
