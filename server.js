@@ -168,7 +168,7 @@ function mergeSkin(name, m) {
   const s = skinOf(name);
   const off = Math.max(s.off, Math.min(LOTUS_OFF, Math.floor(Number(m.off)) || 0));
   const on = Math.max(s.on, Math.min(LOTUS_ON, Math.floor(Number(m.on)) || 0));
-  const u = s.u || m.u === true;
+  const u = s.u || (m.u === true && off >= LOTUS_OFF && on >= LOTUS_ON);
   if (off === s.off && on === s.on && u === s.u) return;
   s.off = off;
   s.on = on;
