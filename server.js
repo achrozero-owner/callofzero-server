@@ -35,7 +35,6 @@ const SOCIAL_FILE = path.join(DATA_DIR, "social.json");
 const BAN_FILE = path.join(DATA_DIR, "bans.json");
 const SCORE_FILE = path.join(DATA_DIR, "scores2.json");
 const OLD_SCORE_FILE = path.join(DATA_DIR, "scores.json");
-const LOW_FILE = path.join(DATA_DIR, "lowtex.json");
 const SKIN_FILE = path.join(DATA_DIR, "skins.json");
 const LOTUS_OFF = 25;
 const LOTUS_ON = 15;
@@ -58,7 +57,6 @@ const friends = new Map();
 const friendReqs = new Map();
 const bans = new Map();
 const scores = new Map();
-const lowSet = new Set();
 const skins = new Map();
 const queue = [];
 const gHist = [];
@@ -103,8 +101,6 @@ function loadAll() {
   if (b) Object.keys(b).forEach((k) => bans.set(k, b[k]));
   const sk = readJson(SKIN_FILE);
   if (sk) Object.keys(sk).forEach((k) => skins.set(k, sk[k]));
-  const l = readJson(LOW_FILE);
-  if (Array.isArray(l)) l.forEach((n) => lowSet.add(n));
   try {
     if (fs.existsSync(OLD_SCORE_FILE)) {
       fs.renameSync(OLD_SCORE_FILE, path.join(DATA_DIR, "scores_old_" + Date.now() + ".json"));
@@ -133,9 +129,6 @@ function saveBans() {
   writeJson(BAN_FILE, o);
 }
 
-function saveLow() {
-  writeJson(LOW_FILE, Array.from(lowSet));
-}
 
 let scoreTimer = null;
 function flushScores() {
@@ -206,6 +199,7 @@ function addScore(name, pts, gun) {
   while (o.w.length < 5) o.w.push(0);
   if (gun >= 0 && gun <= 4) o.w[gun] += pts;
   saveScores();
+  pushBadges();
   return o.t;
 }
 
@@ -230,6 +224,29 @@ function leaderboardList(gun) {
   return arr;
 }
 
+// Top 1 per weapon (DL Q33 and Lotus Flame share one board) plus moderator names.
+let badgeKey = "";
+function badgeMsg() {
+  const top = new Set();
+  for (let gun = 0; gun < 4; gun++) {
+    const first = leaderboardList(gun)[0];
+    if (first) top.add(first.n);
+  }
+  return { t: "badges", top: Array.from(top).sort(), mods: Array.from(modSet).sort() };
+}
+
+function pushBadges() {
+  const msg = badgeMsg();
+  const key = JSON.stringify(msg);
+  if (key === badgeKey) return;
+  badgeKey = key;
+  players.forEach((p) => send(p.ws, msg));
+}
+
+function sendFeed(names, killer, victim) {
+  names.forEach((n) => sendTo(n, { t: "feed", k: killer, v: victim }));
+}
+
 function fetchText(url, cb) {
   https.get(url, (res) => {
     let data = "";
@@ -245,6 +262,7 @@ function refreshModerators() {
       const obj = JSON.parse(txt.trim());
       const list = Array.isArray(obj.moderators) ? obj.moderators : [];
       modSet = new Set(list.map((n) => String(n).toLowerCase()));
+      pushBadges();
     } catch (e) {}
   });
 }
@@ -611,9 +629,9 @@ wss.on("connection", (ws) => {
           t: "loggedIn",
           name: real,
           isMod: isModN(real),
-          tourShow: tour.isPublic || isModN(real),
-          lowtex: lowSet.has(lower)
+          tourShow: tour.isPublic || isModN(real)
         });
+        send(ws, badgeMsg());
         pushFriends(real);
         notifyFriends(real);
         const reqs = friendReqs.get(real);
@@ -840,6 +858,7 @@ wss.on("connection", (ws) => {
           }
         }
         if (otherName) sendTo(otherName, { t: "relay", data: m.data });
+        if (other && m.data.k === "died") sendFeed([me, otherName], otherName, me);
         break;
       }
 
@@ -1016,21 +1035,6 @@ wss.on("connection", (ws) => {
         break;
       }
 
-      case "modLowTex": {
-        if (!isModN(me)) break;
-        const low = String(m.name || "").toLowerCase();
-        const real = known.get(low);
-        if (!real) {
-          send(ws, { t: "error", msg: "Account not found" });
-          break;
-        }
-        lowSet.add(low);
-        saveLow();
-        sendTo(real, { t: "lowtexGrant" });
-        send(ws, { t: "modOk", msg: "LowTex sent to " + real });
-        break;
-      }
-
       case "tourToggle": {
         if (!isModN(me)) break;
         tour.isPublic = !!m.on;
@@ -1154,7 +1158,11 @@ wss.on("connection", (ws) => {
           if (!guard.hitOk(A, { pos: mt.pos.get(to) }, dmg, now)) break;
           mt.hitAt.set(me, A.lastHitAt);
           sendTo(to, { t: "tEvt", ev: "hit", from: me, dmg });
+          if (!mt.lastBy) mt.lastBy = new Map();
+          mt.lastBy.set(to, me);
         } else if (m.ev === "died") {
+          const by = mt.lastBy && mt.lastBy.get(me);
+          if (by) sendFeed(new Set([...mt.alive, ...mt.specs]), by, me);
           tourDeath(me, Number(m.fx) || 0);
         } else if (m.ev === "pad") {
           tourSend(mt, { t: "tEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z }, me);
@@ -1263,6 +1271,7 @@ wss.on("connection", (ws) => {
           if (lh && now - lh.t < 5000 && room.has(lh.by) && lh.by !== me) {
             const kv = room.get(lh.by);
             kv.kills++;
+            sendFeed(Array.from(room.keys()), lh.by, me);
             const pts = lh.head ? HEAD_PTS : KILL_PTS;
             sendTo(lh.by, { t: "fKill", k: kv.kills, pts, gun: lh.gun,
               total: addScore(lh.by, pts, lh.gun) });
