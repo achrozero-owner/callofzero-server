@@ -33,8 +33,8 @@ const PORT = process.env.PORT || 8080;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const SOCIAL_FILE = path.join(DATA_DIR, "social.json");
 const BAN_FILE = path.join(DATA_DIR, "bans.json");
-const SCORE_FILE = path.join(DATA_DIR, "scores2.json");
-const OLD_SCORE_FILE = path.join(DATA_DIR, "scores.json");
+const SCORE_FILE = path.join(DATA_DIR, "scores3.json");
+const OLD_SCORE_FILES = ["scores.json", "scores2.json"];
 const SKIN_FILE = path.join(DATA_DIR, "skins.json");
 const LOTUS_OFF = 25;
 const LOTUS_ON = 15;
@@ -102,9 +102,12 @@ function loadAll() {
   const sk = readJson(SKIN_FILE);
   if (sk) Object.keys(sk).forEach((k) => skins.set(k, sk[k]));
   try {
-    if (fs.existsSync(OLD_SCORE_FILE)) {
-      fs.renameSync(OLD_SCORE_FILE, path.join(DATA_DIR, "scores_old_" + Date.now() + ".json"));
-    }
+    OLD_SCORE_FILES.forEach((f) => {
+      const old = path.join(DATA_DIR, f);
+      if (fs.existsSync(old)) {
+        fs.renameSync(old, path.join(DATA_DIR, f.replace(".json", "_old_" + Date.now() + ".json")));
+      }
+    });
   } catch (e) {}
   const sc = readJson(SCORE_FILE);
   if (sc) Object.keys(sc).forEach((k) => scores.set(k, sc[k]));
