@@ -36,6 +36,7 @@ const BAN_FILE = path.join(DATA_DIR, "bans.json");
 const SCORE_FILE = path.join(DATA_DIR, "scores3.json");
 const OLD_SCORE_FILES = ["scores.json", "scores2.json"];
 const SKIN_FILE = path.join(DATA_DIR, "skins.json");
+const LOADOUT_FILE = path.join(DATA_DIR, "loadouts.json");
 const LOTUS_OFF = 25;
 const LOTUS_ON = 15;
 const INVITE_COOLDOWN = 3000;
@@ -58,6 +59,7 @@ const friendReqs = new Map();
 const bans = new Map();
 const scores = new Map();
 const skins = new Map();
+const loadouts = new Map();
 const queue = [];
 const gHist = [];
 let lastChatId = 0;
@@ -101,6 +103,8 @@ function loadAll() {
   if (b) Object.keys(b).forEach((k) => bans.set(k, b[k]));
   const sk = readJson(SKIN_FILE);
   if (sk) Object.keys(sk).forEach((k) => skins.set(k, sk[k]));
+  const lo = readJson(LOADOUT_FILE);
+  if (lo) Object.keys(lo).forEach((k) => loadouts.set(k, lo[k]));
   try {
     OLD_SCORE_FILES.forEach((f) => {
       const old = path.join(DATA_DIR, f);
@@ -148,6 +152,15 @@ function saveScores() {
 }
 function saveSkins() {
   writeJson(SKIN_FILE, Object.fromEntries(skins));
+}
+
+let loadoutTimer = null;
+function saveLoadouts() {
+  if (loadoutTimer) return;
+  loadoutTimer = setTimeout(() => {
+    loadoutTimer = null;
+    writeJson(LOADOUT_FILE, Object.fromEntries(loadouts));
+  }, 1500);
 }
 
 function skinOf(name) {
@@ -715,6 +728,30 @@ wss.on("connection", (ws) => {
         const other = r.host === me ? r.guest : r.host;
         if (r.res[other] === undefined) setTimeout(() => settleMatch(r), 2500);
         else settleMatch(r);
+        break;
+      }
+
+      case "loadout": {
+        const gun = Math.min(4, Math.max(0, m.gun | 0));
+        const melee = m.melee === 1 ? 1 : 0;
+        loadouts.set(me.toLowerCase(), { gun, melee });
+        saveLoadouts();
+        break;
+      }
+
+      case "profileGet": {
+        const q = String(m.name || "").trim().toLowerCase();
+        if (!q) break;
+        const real = known.get(q) || String(m.name).trim();
+        const l = loadouts.get(q);
+        send(ws, {
+          t: "profile",
+          name: real,
+          online: players.has(real),
+          has: !!l,
+          gun: l ? l.gun : 0,
+          melee: l ? l.melee : 0
+        });
         break;
       }
 
