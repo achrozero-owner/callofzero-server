@@ -45,6 +45,8 @@ const MODERATOR_URL = process.env.MODERATOR_URL ||
 const MOD_REFRESH_MS = 60000;
 const TOUR_SLOTS = 20;
 const TOUR_MOD_SLOTS = 3;
+const TOUR_DRAW_MS = 6000;
+const TOUR_GAP_MS = 6500;
 const FFA_MAX = 12;
 const KILL_PTS = 15;
 const HEAD_PTS = 20;
@@ -301,13 +303,13 @@ setInterval(() => {
   const now = Date.now();
   const mt = tour.match;
   if (mt) {
-    Array.from(mt.alive).forEach((n) => {
-      const last = mt.moved.get(n) || mt.startAt;
-      if (now - last > 45000) {
-        sendTo(n, { t: "tourKicked", by: "inactive" });
-        tourDeath(n, 0);
-      }
-    });
+    const d = mt.duel;
+    if (d && now > d.T) {
+      [d.a, d.b].forEach((n) => {
+        if (mt.duel === d && now - Math.max(d.moved.get(n) || 0, d.T) > 60000) tourDrop(n, true);
+      });
+      if (mt.duel === d && now - d.T > 600000) tourDecide(d);
+    }
   } else {
     let changed = false;
     for (let i = 0; i < TOUR_SLOTS; i++) {
@@ -384,6 +386,11 @@ function leave(name) {
   const p = players.get(name);
   if (!p) return;
   pending.delete(name);
+  const duel = tour.match && tour.match.duel;
+  if (duel && p.room === duel.room.host && (name === duel.a || name === duel.b)) {
+    tourDrop(name);
+    return;
+  }
   if (rooms.has(name)) {
     const r = rooms.get(name);
     if (r.guest) {
@@ -416,14 +423,13 @@ function tryMatch() {
     if (!pb) { queue.unshift(a); continue; }
     leave(a);
     leave(b);
-    rooms.set(a, { host: a, guest: b, guestReady: true, queue: true, startAt: Date.now(), paid: false, res: null });
+    const r = { host: a, guest: b, guestReady: true, queue: true, paid: false, res: null };
+    rooms.set(a, r);
     pa.room = a;
     pb.room = a;
     pa.inGame = true;
     pb.inGame = true;
-    const s = { t: "start", host: a, guest: b, sync: !!(pa.ws.v6 && pb.ws.v6) };
-    send(pa.ws, s);
-    send(pb.ws, s);
+    startDuel(a, r, true);
   }
 }
 
@@ -480,37 +486,194 @@ function removeFromTour(name) {
   }
 }
 
-function tourSend(mt, obj, except) {
-  mt.alive.forEach((n) => { if (n !== except) sendTo(n, obj); });
-  mt.specs.forEach((n) => { if (n !== except) sendTo(n, obj); });
+function tourSpectators(mt, obj) {
+  mt.entrants.forEach((n) => {
+    if (!mt.duel || (n !== mt.duel.a && n !== mt.duel.b)) sendTo(n, obj);
+  });
 }
 
-function tourEndCheck() {
+function tourFinish(winner) {
   const mt = tour.match;
-  if (!mt || mt.alive.size > 1) return;
-  const winner = mt.alive.size === 1 ? Array.from(mt.alive)[0] : "";
-  const all = new Set([...mt.names, ...mt.specs]);
-  all.forEach((n) => {
+  if (!mt) return;
+  clearTimeout(mt.timer);
+  tour.match = null;
+  tour.started = false;
+  tour.players.fill(null);
+  tour.mods.fill(null);
+  mt.entrants.forEach((n) => {
     sendTo(n, { t: "tOver", winner });
     const q = players.get(n);
     if (q) q.inGame = false;
   });
-  tour.match = null;
-  tour.started = false;
   if (winner) {
     players.forEach((q) => send(q.ws, { t: "announce", text: "Tournament winner: " + winner, by: "Tournament" }));
   }
   broadcastTour();
 }
 
-function tourDeath(name, fx, quit) {
+function tourDraw() {
   const mt = tour.match;
-  if (!mt || !mt.alive.has(name)) return;
-  mt.alive.delete(name);
-  mt.pos.delete(name);
-  mt.specs.add(name);
-  tourSend(mt, { t: "tEvt", ev: "died", from: name, fx: fx || 0, quit: !!quit }, name);
-  tourEndCheck();
+  if (!mt) return;
+  clearTimeout(mt.timer);
+  mt.duel = null;
+  mt.entrants.forEach((n) => {
+    if (!players.has(n)) {
+      mt.entrants.delete(n);
+      removeFromTour(n);
+    }
+  });
+  const live = Array.from(mt.entrants);
+  if (live.length <= 1) {
+    tourFinish(live[0] || "");
+    return;
+  }
+  const a = live.splice(Math.floor(Math.random() * live.length), 1)[0];
+  const b = live[Math.floor(Math.random() * live.length)];
+  const msg = { t: "tourDraw", a, b, seed: Math.floor(Math.random() * 1000000) };
+  broadcastTour();
+  mt.entrants.forEach((n) => sendTo(n, msg));
+  mt.timer = setTimeout(() => tourDuel(a, b), TOUR_DRAW_MS);
+}
+
+function tourDuel(a, b) {
+  const mt = tour.match;
+  if (!mt) return;
+  const pa = players.get(a);
+  const pb = players.get(b);
+  if (!pa || !pb || !mt.entrants.has(a) || !mt.entrants.has(b)) {
+    tourDraw();
+    return;
+  }
+  removeFromQueue(a);
+  removeFromQueue(b);
+  leave(a);
+  leave(b);
+  const r = { host: a, guest: b, guestReady: true, queue: true, tour: true, paid: false, res: {} };
+  rooms.set(a, r);
+  pa.room = a;
+  pb.room = a;
+  pa.inGame = true;
+  pb.inGame = true;
+  pa.mv = null;
+  pb.mv = null;
+  mt.duel = { a, b, room: r, pos: new Map(), pose: new Map(), moved: new Map(), deaths: {}, T: 0 };
+  tourSpectators(mt, { t: "tourWatch", a, b });
+  startDuel(a, r, false);
+  mt.duel.T = r.startAt;
+}
+
+function tourClearRoom(d) {
+  const r = d.room;
+  clearTimeout(r.goTimer);
+  clearTimeout(r.resTimer);
+  if (rooms.get(r.host) === r) rooms.delete(r.host);
+  [d.a, d.b].forEach((n) => {
+    const q = players.get(n);
+    if (q && q.room === r.host) {
+      q.room = null;
+      q.inGame = false;
+      q.duelHit = null;
+    }
+  });
+}
+
+function tourDuelEnd(winner) {
+  const mt = tour.match;
+  const d = mt && mt.duel;
+  if (!d) return;
+  const loser = winner === d.a ? d.b : d.a;
+  tourClearRoom(d);
+  tourSpectators(mt, { t: "tourResult", winner, loser });
+  mt.duel = null;
+  mt.entrants.delete(loser);
+  removeFromTour(loser);
+  sendTo(loser, { t: "tourOut" });
+  broadcastTour();
+  clearTimeout(mt.timer);
+  mt.timer = setTimeout(tourDraw, TOUR_GAP_MS);
+}
+
+function tourDecide(d) {
+  const mt = tour.match;
+  if (!mt || mt.duel !== d) return;
+  const res = d.room.res;
+  const da = d.deaths[d.a] || 0;
+  const db = d.deaths[d.b] || 0;
+  let winner = da < db ? d.a : db < da ? d.b : (Math.random() < 0.5 ? d.a : d.b);
+  if (res[d.a] === true && res[d.b] !== true) winner = d.a;
+  if (res[d.b] === true && res[d.a] !== true) winner = d.b;
+  tourDuelEnd(winner);
+}
+
+function tourDrop(name, kicked) {
+  const mt = tour.match;
+  if (!mt || !mt.entrants.has(name)) return;
+  const d = mt.duel;
+  if (d && (d.a === name || d.b === name)) {
+    const other = d.a === name ? d.b : d.a;
+    sendTo(other, { t: "roomClosed" });
+    tourDuelEnd(other);
+    if (kicked) sendTo(name, { t: "roomClosed" });
+    return;
+  }
+  mt.entrants.delete(name);
+  removeFromTour(name);
+  const q = players.get(name);
+  if (q) q.inGame = false;
+  if (kicked) sendTo(name, { t: "tourOut" });
+  broadcastTour();
+  if (mt.entrants.size <= 1) tourFinish(Array.from(mt.entrants)[0] || "");
+}
+
+function tourRelay(me, data) {
+  const mt = tour.match;
+  const d = mt && mt.duel;
+  if (!d || (me !== d.a && me !== d.b)) return;
+  if (data.k === "pos") {
+    const lp = d.pose.get(me);
+    if (!lp || Math.abs(data.x - lp.x) > 0.05 || Math.abs(data.z - lp.z) > 0.05
+      || Math.abs((data.yaw || 0) - lp.yaw) > 0.02) {
+      d.pose.set(me, { x: data.x, z: data.z, yaw: data.yaw || 0 });
+      d.moved.set(me, Date.now());
+    }
+    d.pos.set(me, {
+      x: data.x, z: data.z, f: data.feet, yw: data.yaw, pt: data.pitch, hp: data.hp, gn: data.gun,
+      rl: data.rl, pr: data.pr, cr: data.cr, sl: data.sl, ad: data.ads, ml: data.melee, mi: data.mi, ar: data.ar
+    });
+  } else if (data.k === "died") {
+    d.deaths[me] = (d.deaths[me] || 0) + 1;
+    tourSpectators(mt, { t: "tEvt", ev: "died", from: me, fx: Number(data.fx) || 0 });
+  } else if (data.k === "shot" || data.k === "smoke" || data.k === "pad") {
+    tourSpectators(mt, Object.assign({}, data, { t: "tEvt", ev: data.k, from: me }));
+  }
+}
+
+function startDuel(key, r, queued) {
+  const a = players.get(r.host);
+  const b = players.get(r.guest);
+  if (!a || !b) return;
+  const lead = (x, y) => (x.ws.ver >= 7 ? 3000
+    : (x.ws.ver === 6 && y.ws.ver >= 6 ? 3900 : 6900) + (queued ? 1100 : 0));
+  const wait = Math.max(lead(a, b), lead(b, a));
+  clearTimeout(r.goTimer);
+  r.intro = null;
+  r.startAt = Date.now() + wait;
+  const stamp = r.startAt;
+  [[a, b], [b, a]].forEach(([x, y]) => {
+    const msg = {
+      t: "start", host: r.host, guest: r.guest, tour: !!r.tour,
+      sync: x.ws.ver === 6 && y.ws.ver >= 6, timed: x.ws.ver >= 7
+    };
+    const delay = wait - lead(x, y);
+    if (delay <= 0) {
+      send(x.ws, msg);
+      return;
+    }
+    if (x.ws.ver >= 7) send(x.ws, { t: "found", host: r.host, guest: r.guest });
+    setTimeout(() => {
+      if (rooms.get(key) === r && r.startAt === stamp && r.guest === msg.guest) send(x.ws, msg);
+    }, delay);
+  });
 }
 
 function ffaLeave(name) {
@@ -532,15 +695,11 @@ function ffaCountMsg() {
 
 setInterval(() => {
   const mt = tour.match;
-  if (mt && mt.pos.size > 0) {
+  if (mt && mt.duel && mt.duel.pos.size > 0) {
     const arr = [];
-    mt.pos.forEach((d, n) => { d.n = n; arr.push(d); });
-    const msg = JSON.stringify({ t: "tSnap", p: arr });
-    const old = legacy({ t: "tSnap", p: arr });
-    new Set([...mt.alive, ...mt.specs]).forEach((n) => {
-      const q = players.get(n);
-      if (q && q.ws.readyState === 1) q.ws.send(q.ws.v5 ? msg : old);
-    });
+    mt.duel.pos.forEach((d, n) => { d.n = n; arr.push(d); });
+    mt.duel.pos.clear();
+    tourSpectators(mt, { t: "tSnap", p: arr });
   }
   for (let m = 0; m < 2; m++) {
     const room = ffa[m];
@@ -610,7 +769,7 @@ wss.on("connection", (ws) => {
         return;
       }
       ws.v5 = Number(m.cv) >= 5;
-      ws.v6 = Number(m.cv) >= 6;
+      ws.ver = Number(m.cv) || 0;
       guard.checkLogin(m, name, (res) => {
         if (ws.readyState !== 1 || me) return;
         const lower = name.toLowerCase();
@@ -724,6 +883,21 @@ wss.on("connection", (ws) => {
       case "matchResult": {
         const r = p.room ? rooms.get(p.room) : null;
         if (!r || !r.guest || !r.startAt || r.paid) break;
+        if (r.tour) {
+          const mt = tour.match;
+          const d = mt && mt.duel;
+          if (!d || d.room !== r || now - r.startAt < 8000) break;
+          const foe = d.a === me ? d.b : d.a;
+          if (m.won && (d.deaths[foe] || 0) < 3) break;
+          r.res[me] = !!m.won;
+          if (r.res[foe] !== undefined) {
+            settleMatch(r);
+            tourDecide(d);
+          } else {
+            r.resTimer = setTimeout(() => { settleMatch(r); tourDecide(d); }, 3000);
+          }
+          break;
+        }
         if (now - r.startAt < 20000) break;
         r.res = r.res || {};
         r.res[me] = !!m.won;
@@ -872,16 +1046,10 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "Opponent is not ready" });
           break;
         }
-        r.startAt = now;
+        if (r.startAt > now) break;
         r.paid = false;
         r.res = null;
-        clearTimeout(r.goTimer);
-        r.intro = null;
-        const hp = players.get(r.host);
-        const gp2 = players.get(r.guest);
-        const s = { t: "start", host: r.host, guest: r.guest, sync: !!(hp && gp2 && hp.ws.v6 && gp2.ws.v6) };
-        sendTo(r.host, s);
-        sendTo(r.guest, s);
+        startDuel(me, r, false);
         break;
       }
 
@@ -896,6 +1064,11 @@ wss.on("connection", (ws) => {
         if (!r || !r.guest || !(n >= 0 && n < 100)) break;
         if (!r.intro || r.intro.start !== r.startAt) r.intro = { start: r.startAt, n: -1, sent: -1, who: new Set() };
         const it = r.intro;
+        const opp = players.get(r.host === me ? r.guest : r.host);
+        if (opp && opp.ws.ver >= 7) {
+          setTimeout(() => sendTo(me, { t: "go", n }), n === 0 ? Math.max(0, r.startAt - now) : 4000);
+          break;
+        }
         if (n <= it.sent) {
           send(ws, { t: "go", n: it.sent });
           break;
@@ -925,6 +1098,7 @@ wss.on("connection", (ws) => {
         const other = otherName ? players.get(otherName) : null;
         if (!guard.relayOk(p, other, m.data, now)) break;
         p.active = true;
+        if (r.tour) tourRelay(me, m.data);
         if (other && m.data.k === "hit") {
           other.duelHit = { by: me, t: now, head: !!m.data.head, gun: p.lastPos ? p.lastPos.gn : 0, ml: !!(p.lastPos && p.lastPos.ml) };
         } else if (other && m.data.k === "died") {
@@ -1117,7 +1291,7 @@ wss.on("connection", (ws) => {
       case "tourToggle": {
         if (!isModN(me)) break;
         tour.isPublic = !!m.on;
-        if (!tour.isPublic) {
+        if (!tour.isPublic && !tour.match) {
           for (let i = 0; i < TOUR_SLOTS; i++) {
             const n = tour.players[i];
             if (n && !isModN(n)) {
@@ -1137,6 +1311,10 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "THE GAME IS STARTED." });
           break;
         }
+        if (!(ws.ver >= 7)) {
+          send(ws, { t: "error", msg: "Update the game to join the tournament" });
+          break;
+        }
         if (!tour.isPublic && !isModN(me)) {
           send(ws, { t: "error", msg: "Tournament is private" });
           break;
@@ -1149,7 +1327,7 @@ wss.on("connection", (ws) => {
       }
 
       case "tourModSeat": {
-        if (!isModN(me) || tour.match) break;
+        if (!isModN(me) || tour.match || !(ws.ver >= 7)) break;
         const slot = Number(m.slot);
         if (!(slot >= 0 && slot < TOUR_MOD_SLOTS) || tour.mods[slot] !== null) break;
         removeFromTour(me);
@@ -1170,34 +1348,20 @@ wss.on("connection", (ws) => {
           break;
         }
         if (tour.match) break;
-        const list = tour.players.filter((n) => n && players.has(n));
-        if (list.length < 2 || list.length > TOUR_SLOTS) {
-          send(ws, { t: "error", msg: "Need 2 to 20 players" });
+        const list = [...tour.players, ...tour.mods].filter((n) => n && players.has(n));
+        if (list.length < 2) {
+          send(ws, { t: "error", msg: "Need at least 2 players" });
           break;
         }
-        const specs = tour.mods.filter((n) => n && players.has(n));
-        tour.match = {
-          names: new Set(list), alive: new Set(list), specs: new Set(specs),
-          pos: new Map(), mv: new Map(), hitAt: new Map(), moved: new Map(), pose: new Map(), startAt: Date.now()
-        };
+        tour.match = { entrants: new Set(list), duel: null, timer: null };
         tour.started = true;
-        list.forEach((n, i) => {
+        list.forEach((n) => {
           removeFromQueue(n);
           leave(n);
           const q = players.get(n);
-          if (q) {
-            q.inGame = true;
-            send(q.ws, { t: "tourBegin", players: list, idx: i, role: "p" });
-          }
+          if (q) q.inGame = true;
         });
-        specs.forEach((n) => {
-          const q = players.get(n);
-          if (q) {
-            q.inGame = true;
-            send(q.ws, { t: "tourBegin", players: list, idx: -1, role: "s" });
-          }
-        });
-        broadcastTour();
+        tourDraw();
         break;
       }
 
@@ -1210,69 +1374,9 @@ wss.on("connection", (ws) => {
         break;
       }
 
-      case "tPos": {
-        const mt = tour.match;
-        if (!mt || !mt.alive.has(me) || !m.d) break;
-        if (!guard.moveOk(mt.mv.get(me), m.d, now)) break;
-        mt.mv.set(me, { x: m.d.x, z: m.d.z, f: m.d.f, t: now });
-        const lp = mt.pose.get(me);
-        if (!lp || Math.abs(m.d.x - lp.x) > 0.05 || Math.abs(m.d.z - lp.z) > 0.05
-          || Math.abs((m.d.yw || 0) - (lp.yw || 0)) > 0.02) {
-          mt.moved.set(me, now);
-          mt.pose.set(me, { x: m.d.x, z: m.d.z, yw: m.d.yw || 0 });
-        }
-        mt.pos.set(me, m.d);
-        p.active = true;
+      case "tLeave":
+        tourDrop(me);
         break;
-      }
-
-      case "tEvt": {
-        const mt = tour.match;
-        if (!mt || !mt.alive.has(me)) break;
-        if (m.ev === "hit") {
-          const to = String(m.to || "");
-          if (!mt.alive.has(to) || to === me) break;
-          const A = { pos: mt.pos.get(me), lastHitAt: mt.hitAt.get(me) || 0, owner: p };
-          const dmg = Number(m.dmg) || 0;
-          if (!guard.hitOk(A, { pos: mt.pos.get(to) }, dmg, now)) break;
-          mt.hitAt.set(me, A.lastHitAt);
-          sendTo(to, { t: "tEvt", ev: "hit", from: me, dmg });
-          if (!mt.lastBy) mt.lastBy = new Map();
-          mt.lastBy.set(to, me);
-        } else if (m.ev === "died") {
-          const by = mt.lastBy && mt.lastBy.get(me);
-          if (by) sendFeed(new Set([...mt.alive, ...mt.specs]), by, me);
-          tourDeath(me, Number(m.fx) || 0);
-        } else if (m.ev === "pad") {
-          tourSend(mt, { t: "tEvt", ev: "pad", from: me, x: m.x, y: m.y, z: m.z }, me);
-        } else if (m.ev === "smoke") {
-          tourSend(mt, { t: "tEvt", ev: "smoke", from: me, sx: m.sx, sy: m.sy, sz: m.sz, vx: m.vx, vy: m.vy, vz: m.vz }, me);
-        } else if (m.ev === "shot") {
-          const a = mt.pos.get(me);
-          const msg = { t: "tEvt", ev: "shot", from: me, g: Number(m.g) || 0 };
-          new Set([...mt.alive, ...mt.specs]).forEach((n) => {
-            if (n === me) return;
-            const b = mt.pos.get(n);
-            if (a && b) {
-              const dx = a.x - b.x;
-              const dz = a.z - b.z;
-              if (dx * dx + dz * dz > 4900) return;
-            }
-            sendTo(n, msg);
-          });
-        }
-        break;
-      }
-
-      case "tLeave": {
-        const mt = tour.match;
-        if (mt) {
-          tourDeath(me, 0, true);
-          if (tour.match) tour.match.specs.delete(me);
-        }
-        p.inGame = false;
-        break;
-      }
 
       case "ffaCount":
         send(ws, ffaCountMsg());
@@ -1393,7 +1497,7 @@ wss.on("connection", (ws) => {
         break;
 
       case "skinSync":
-        if (!guard.enforcing() || p.verified) mergeSkin(me, ws.v6 ? m : { off: m.off, on: 0, u: m.u });
+        if (!guard.enforcing() || p.verified) mergeSkin(me, ws.ver >= 6 ? m : { off: m.off, on: 0, u: m.u });
         sendSkins(p);
         break;
 
@@ -1413,8 +1517,7 @@ wss.on("connection", (ws) => {
     if (!me) return;
     const p = players.get(me);
     if (p && p.ws === ws) {
-      tourDeath(me, 0, true);
-      if (tour.match) tour.match.specs.delete(me);
+      tourDrop(me);
       ffaLeave(me);
       removeFromQueue(me);
       leave(me);
