@@ -190,7 +190,8 @@ function sendSkins(p) {
   send(p.ws, { t: "skins", off: s.off, on: s.on, u: s.u });
 }
 
-function addSkinKill(name) {
+function addSkinKill(name, gun, melee) {
+  if (gun !== 1 || melee) return;
   const s = skinOf(name);
   if (s.u || s.on >= LOTUS_ON) return;
   s.on++;
@@ -240,7 +241,6 @@ function leaderboardList(gun) {
   return arr;
 }
 
-// Top 1 per weapon (DL Q33 and Lotus Flame share one board) plus moderator names.
 let badgeKey = "";
 function badgeMsg() {
   const top = new Set();
@@ -421,7 +421,7 @@ function tryMatch() {
     pb.room = a;
     pa.inGame = true;
     pb.inGame = true;
-    const s = { t: "start", host: a, guest: b };
+    const s = { t: "start", host: a, guest: b, sync: !!(pa.ws.v6 && pb.ws.v6) };
     send(pa.ws, s);
     send(pb.ws, s);
   }
@@ -610,6 +610,7 @@ wss.on("connection", (ws) => {
         return;
       }
       ws.v5 = Number(m.cv) >= 5;
+      ws.v6 = Number(m.cv) >= 6;
       guard.checkLogin(m, name, (res) => {
         if (ws.readyState !== 1 || me) return;
         const lower = name.toLowerCase();
@@ -874,7 +875,11 @@ wss.on("connection", (ws) => {
         r.startAt = now;
         r.paid = false;
         r.res = null;
-        const s = { t: "start", host: r.host, guest: r.guest };
+        clearTimeout(r.goTimer);
+        r.intro = null;
+        const hp = players.get(r.host);
+        const gp2 = players.get(r.guest);
+        const s = { t: "start", host: r.host, guest: r.guest, sync: !!(hp && gp2 && hp.ws.v6 && gp2.ws.v6) };
         sendTo(r.host, s);
         sendTo(r.guest, s);
         break;
@@ -885,6 +890,34 @@ wss.on("connection", (ws) => {
         leave(me);
         break;
 
+      case "introDone": {
+        const r = p.room ? rooms.get(p.room) : null;
+        const n = Math.floor(Number(m.n));
+        if (!r || !r.guest || !(n >= 0 && n < 100)) break;
+        if (!r.intro || r.intro.start !== r.startAt) r.intro = { start: r.startAt, n: -1, sent: -1, who: new Set() };
+        const it = r.intro;
+        if (n <= it.sent) {
+          send(ws, { t: "go", n: it.sent });
+          break;
+        }
+        const go = () => {
+          if (r.intro !== it || it.sent >= n) return;
+          it.sent = n;
+          clearTimeout(r.goTimer);
+          sendTo(r.host, { t: "go", n });
+          sendTo(r.guest, { t: "go", n });
+        };
+        if (it.n !== n) {
+          it.n = n;
+          it.who.clear();
+          clearTimeout(r.goTimer);
+          r.goTimer = setTimeout(go, 10000);
+        }
+        it.who.add(me);
+        if (it.who.has(r.host) && it.who.has(r.guest)) go();
+        break;
+      }
+
       case "relay": {
         const r = p.room ? rooms.get(p.room) : null;
         if (!r) break;
@@ -893,14 +926,14 @@ wss.on("connection", (ws) => {
         if (!guard.relayOk(p, other, m.data, now)) break;
         p.active = true;
         if (other && m.data.k === "hit") {
-          other.duelHit = { by: me, t: now, head: !!m.data.head, gun: p.lastPos ? p.lastPos.gn : 0 };
+          other.duelHit = { by: me, t: now, head: !!m.data.head, gun: p.lastPos ? p.lastPos.gn : 0, ml: !!(p.lastPos && p.lastPos.ml) };
         } else if (other && m.data.k === "died") {
           const h = p.duelHit;
           p.duelHit = null;
           if (h && h.by === otherName && now - h.t < 5000) {
             const pts = h.head ? HEAD_PTS : KILL_PTS;
             sendTo(otherName, { t: "scoreAdd", pts, total: addScore(otherName, pts, h.gun) });
-            addSkinKill(otherName);
+            addSkinKill(otherName, h.gun, h.ml);
           }
         }
         if (otherName) sendTo(otherName, { t: "relay", data: m.data });
@@ -1300,7 +1333,7 @@ wss.on("connection", (ws) => {
           if (!tv || tv.dead || mine.dead || to === me) break;
           const dmg = Number(m.dmg) || 0;
           if (!guard.hitOk(mine, tv, dmg, now)) break;
-          tv.lastHit = { by: me, t: now, head: !!m.head, gun: Number(mine.pos.gn) || 0 };
+          tv.lastHit = { by: me, t: now, head: !!m.head, gun: Number(mine.pos.gn) || 0, ml: !!mine.pos.ml };
           sendTo(to, { t: "fEvt", ev: "hit", from: me, dmg });
         } else if (m.ev === "died") {
           if (mine.dead) break;
@@ -1319,9 +1352,9 @@ wss.on("connection", (ws) => {
             kv.kills++;
             sendFeed(Array.from(room.keys()), lh.by, me);
             const pts = lh.head ? HEAD_PTS : KILL_PTS;
-            sendTo(lh.by, { t: "fKill", k: kv.kills, pts, gun: lh.gun,
+            sendTo(lh.by, { t: "fKill", k: kv.kills, pts, gun: lh.gun, ml: lh.ml,
               total: addScore(lh.by, pts, lh.gun) });
-            addSkinKill(lh.by);
+            addSkinKill(lh.by, lh.gun, lh.ml);
           }
         } else if (m.ev === "pad" && !mine.dead) {
           room.forEach((x, n) => {
@@ -1360,7 +1393,7 @@ wss.on("connection", (ws) => {
         break;
 
       case "skinSync":
-        if (!guard.enforcing() || p.verified) mergeSkin(me, m);
+        if (!guard.enforcing() || p.verified) mergeSkin(me, ws.v6 ? m : { off: m.off, on: 0, u: m.u });
         sendSkins(p);
         break;
 
