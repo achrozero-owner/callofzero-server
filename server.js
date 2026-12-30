@@ -294,6 +294,7 @@ function isModN(name) {
   return !!q && isMod(name) && (!STRICT || q.verified);
 }
 
+const population = require("./population");
 const vote = require("./vote")({ players, send, isModN, dataDir: DATA_DIR });
 
 setInterval(() => {
@@ -502,13 +503,13 @@ function tourEndCheck() {
   broadcastTour();
 }
 
-function tourDeath(name, fx) {
+function tourDeath(name, fx, quit) {
   const mt = tour.match;
   if (!mt || !mt.alive.has(name)) return;
   mt.alive.delete(name);
   mt.pos.delete(name);
   mt.specs.add(name);
-  tourSend(mt, { t: "tEvt", ev: "died", from: name, fx: fx || 0 }, name);
+  tourSend(mt, { t: "tEvt", ev: "died", from: name, fx: fx || 0, quit: !!quit }, name);
   tourEndCheck();
 }
 
@@ -752,6 +753,11 @@ wss.on("connection", (ws) => {
           gun: l ? l.gun : 0,
           melee: l ? l.melee : 0
         });
+        break;
+      }
+
+      case "population": {
+        population.count((n) => send(ws, { t: "population", n }));
         break;
       }
 
@@ -1095,7 +1101,7 @@ wss.on("connection", (ws) => {
       case "tourJoin": {
         const slot = Number(m.slot);
         if (tour.match) {
-          send(ws, { t: "error", msg: "Tournament in progress" });
+          send(ws, { t: "error", msg: "THE GAME IS STARTED." });
           break;
         }
         if (!tour.isPublic && !isModN(me)) {
@@ -1228,8 +1234,8 @@ wss.on("connection", (ws) => {
       case "tLeave": {
         const mt = tour.match;
         if (mt) {
-          tourDeath(me, 0);
-          mt.specs.delete(me);
+          tourDeath(me, 0, true);
+          if (tour.match) tour.match.specs.delete(me);
         }
         p.inGame = false;
         break;
@@ -1374,7 +1380,7 @@ wss.on("connection", (ws) => {
     if (!me) return;
     const p = players.get(me);
     if (p && p.ws === ws) {
-      tourDeath(me, 0);
+      tourDeath(me, 0, true);
       if (tour.match) tour.match.specs.delete(me);
       ffaLeave(me);
       removeFromQueue(me);
