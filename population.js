@@ -2,7 +2,7 @@
 const https = require("https");
 const crypto = require("crypto");
 
-const CACHE_MS = 15000;
+const CACHE_MS = 60000;
 let account = null;
 try {
   account = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT || "null");
@@ -38,6 +38,26 @@ function post(hostname, path, headers, body, cb) {
   req.setTimeout(6000, () => { req.destroy(); fin(null); });
   req.on("error", () => fin(null));
   req.end(body);
+}
+
+function get(hostname, path, bearer, cb) {
+  let done = false;
+  const fin = (v) => { if (!done) { done = true; cb(v); } };
+  const req = https.request({ hostname, path, method: "GET", headers: { Authorization: "Bearer " + bearer } }, (res) => {
+    let data = "";
+    res.setEncoding("utf8");
+    res.on("data", (c) => (data += c));
+    res.on("end", () => {
+      try {
+        fin(res.statusCode === 200 ? JSON.parse(data) : null);
+      } catch (e) {
+        fin(null);
+      }
+    });
+  });
+  req.setTimeout(10000, () => { req.destroy(); fin(null); });
+  req.on("error", () => fin(null));
+  req.end();
 }
 
 function b64(obj) {
@@ -103,11 +123,20 @@ function count(cb) {
       finish(-1);
       return;
     }
-    post("identitytoolkit.googleapis.com",
-      "/v1/projects/" + encodeURIComponent(account.project_id) + "/accounts:query",
-      { "Content-Type": "application/json", Authorization: "Bearer " + t },
-      JSON.stringify({ returnUserInfo: false }),
-      (j) => finish(j && j.recordsCount !== undefined ? Number(j.recordsCount) : -1));
+    const base = "/v1/projects/" + encodeURIComponent(account.project_id) + "/accounts:batchGet?maxResults=1000";
+    let total = 0;
+    const page = (next) => {
+      get("identitytoolkit.googleapis.com", base + (next ? "&nextPageToken=" + encodeURIComponent(next) : ""), t, (j) => {
+        if (!j) {
+          finish(-1);
+          return;
+        }
+        total += Array.isArray(j.users) ? j.users.length : 0;
+        if (j.nextPageToken && j.users && j.users.length) page(j.nextPageToken);
+        else finish(total);
+      });
+    };
+    page("");
   });
 }
 
