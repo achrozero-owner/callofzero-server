@@ -250,7 +250,8 @@ function badgeMsg() {
     const first = leaderboardList(gun)[0];
     if (first) top.add(first.n);
   }
-  return { t: "badges", top: Array.from(top).sort(), mods: Array.from(modSet).sort() };
+  const off = Array.from(top).filter((n) => players.get(n) && players.get(n).auraOff);
+  return { t: "badges", top: Array.from(top).sort(), mods: Array.from(modSet).sort(), auraOff: off.sort() };
 }
 
 function pushBadges() {
@@ -648,6 +649,256 @@ function tourRelay(me, data) {
   }
 }
 
+const duos = new Map();
+const duoOf = new Map();
+const DUO_ROUNDS = 3;
+
+function duoNames(d) {
+  return d.slots.filter(Boolean);
+}
+
+function duoSend(d, obj, except) {
+  duoNames(d).forEach((n) => { if (n !== except) sendTo(n, obj); });
+}
+
+function duoState(d) {
+  duoSend(d, {
+    t: "duoState", h: d.host, s: d.slots.map((n) => n || ""),
+    r: d.slots.map((n) => !!n && d.ready.has(n)),
+    g: d.slots.map((n) => (n && players.get(n) ? players.get(n).duoGun || 0 : 0))
+  });
+}
+
+function duoStopMatch(d) {
+  if (d.match) clearTimeout(d.match.timer);
+  d.match = null;
+  d.ready.clear();
+}
+
+function duoTeam(d, n) {
+  const i = d.match ? d.match.slots.indexOf(n) : -1;
+  return i < 0 ? -1 : (i < 2 ? 0 : 1);
+}
+
+function duoEnd(d, team) {
+  duoSend(d, { t: "dEnd", w: team });
+  duoStopMatch(d);
+  duoState(d);
+}
+
+function duoCheckWipe(d) {
+  const mt = d.match;
+  if (!mt) return;
+  const here = [0, 1].map((t) => duoNames(d).filter((n) => duoTeam(d, n) === t));
+  if (!here[0].length) return duoEnd(d, 1);
+  if (!here[1].length) return duoEnd(d, 0);
+  if (mt.over) return;
+  const up = [0, 1].map((t) => here[t].some((n) => mt.alive.has(n)));
+  if (up[0] && up[1]) return;
+  mt.over = true;
+  const w = up[0] ? 0 : up[1] ? 1 : -1;
+  if (w >= 0) mt.score[w]++;
+  duoSend(d, { t: "dScore", sa: mt.score[0], sb: mt.score[1], w });
+  if (w >= 0 && mt.score[w] >= DUO_ROUNDS) return duoEnd(d, w);
+  mt.timer = setTimeout(() => {
+    if (d.match !== mt) return;
+    mt.over = false;
+    mt.alive = new Set(duoNames(d));
+    mt.lastHit.clear();
+    mt.liveAt = Date.now() + 3000;
+    duoSend(d, { t: "dRound", sa: mt.score[0], sb: mt.score[1] });
+  }, 2500);
+}
+
+function duoLeave(name) {
+  const h = duoOf.get(name);
+  if (h === undefined) return;
+  duoOf.delete(name);
+  const d = duos.get(h);
+  const p = players.get(name);
+  if (p) p.inGame = false;
+  if (!d) return;
+  if (h === name) {
+    duos.delete(h);
+    duoStopMatch(d);
+    duoNames(d).forEach((n) => {
+      if (n === name) return;
+      duoOf.delete(n);
+      const q = players.get(n);
+      if (q) q.inGame = false;
+      sendTo(n, { t: "duoClosed" });
+    });
+    return;
+  }
+  const i = d.slots.indexOf(name);
+  if (i >= 0) d.slots[i] = null;
+  d.ready.delete(name);
+  if (d.match) {
+    d.match.alive.delete(name);
+    d.match.pos.delete(name);
+    duoSend(d, { t: "dEvt", ev: "left", from: name });
+    duoCheckWipe(d);
+  }
+  if (duos.get(h) === d) duoState(d);
+}
+
+function duoFree(p, name) {
+  return !duoOf.has(name) && !p.inGame && !p.room && !(tour.match && tour.match.entrants.has(name));
+}
+
+function duoJoin(name, p, d) {
+  const i = d.slots.indexOf(null);
+  if (i < 0 || d.match) {
+    send(p.ws, { t: "duoFull" });
+    return;
+  }
+  removeFromQueue(name);
+  d.slots[i] = name;
+  d.invites.delete(name);
+  duoOf.set(name, d.host);
+  p.inGame = true;
+  duoState(d);
+}
+
+function duoEvent(name, data) {
+  const d = duos.get(duoOf.get(name));
+  const mt = d && d.match;
+  if (!mt) return;
+  const now = Date.now();
+  if (data.ev === "hit") {
+    const to = String(data.to || "");
+    const dmg = Number(data.dmg);
+    if (now < mt.liveAt || !mt.alive.has(name) || !mt.alive.has(to) || duoTeam(d, to) === duoTeam(d, name)) return;
+    if (!(dmg > 0 && dmg <= 200)) return;
+    const ps = mt.pose.get(name) || {};
+    mt.lastHit.set(to, { by: name, gun: ps.gn || 0, ml: !!ps.ml, head: !!data.head });
+    sendTo(to, { t: "dEvt", ev: "hit", from: name, dmg });
+  } else if (data.ev === "died") {
+    if (!mt.alive.delete(name)) return;
+    const lh = mt.lastHit.get(name);
+    duoSend(d, { t: "dEvt", ev: "died", from: name, by: lh ? lh.by : "", fx: Number(data.fx) || 0 }, name);
+    if (lh && duoOf.get(lh.by) === d.host) {
+      addSkinKill(lh.by, lh.gun, lh.ml);
+      sendTo(lh.by, { t: "dKill", gun: lh.gun, ml: lh.ml });
+    }
+    duoCheckWipe(d);
+  } else if (data.ev === "shot" || data.ev === "smoke" || data.ev === "pad") {
+    duoSend(d, Object.assign({}, data, { t: "dEvt", from: name }), name);
+  }
+}
+
+function duoMessage(ws, me, p, m, now) {
+  const d = duos.get(duoOf.get(me));
+  const info = (msg) => send(ws, { t: "duoInfo", msg });
+  switch (m.t) {
+    case "duoList":
+      send(ws, {
+        t: "duoList",
+        list: Array.from(duos.values()).slice(0, 50).map((x) => ({ h: x.host, n: duoNames(x).length }))
+      });
+      break;
+    case "duoCreate": {
+      if (!duoFree(p, me)) return info("Leave your current game first");
+      removeFromQueue(me);
+      p.duoGun = Number(m.gun) || 0;
+      const x = { host: me, slots: [me, null, null, null], ready: new Set(), invites: new Set(), match: null };
+      duos.set(me, x);
+      duoOf.set(me, me);
+      p.inGame = true;
+      duoState(x);
+      break;
+    }
+    case "duoJoin": {
+      const x = duos.get(String(m.h || ""));
+      if (!x) return info("Lobby no longer exists");
+      if (!duoFree(p, me)) return info("Leave your current game first");
+      p.duoGun = Number(m.gun) || 0;
+      duoJoin(me, p, x);
+      break;
+    }
+    case "duoInvite": {
+      if (!d || d.host !== me || d.match) return;
+      const target = String(m.to || "");
+      const tp = players.get(target);
+      if (!tp || target === me) return info("Player offline");
+      if (tp.busy) return info("Player is on Busy Mode");
+      if (!duoFree(tp, target)) return info("Player is busy");
+      if (duoNames(d).length >= 4) return info("Lobby is full");
+      if (now - p.lastInvite < INVITE_COOLDOWN) return info("Wait 3 seconds before inviting again");
+      p.lastInvite = now;
+      d.invites.add(target);
+      send(tp.ws, { t: "duoInvited", from: me });
+      info("Invite sent to " + target);
+      break;
+    }
+    case "duoAnswer": {
+      const x = duos.get(String(m.h || ""));
+      if (!x || !x.invites.has(me)) {
+        if (m.ok) info("Lobby no longer exists");
+        return;
+      }
+      if (!m.ok) {
+        x.invites.delete(me);
+        sendTo(x.host, { t: "duoInfo", msg: me + " declined" });
+        return;
+      }
+      if (!duoFree(p, me)) return info("Leave your current game first");
+      p.duoGun = Number(m.gun) || 0;
+      duoJoin(me, p, x);
+      break;
+    }
+    case "duoMove": {
+      const i = Math.floor(Number(m.slot));
+      if (!d || d.match || !(i >= 0 && i < 4) || d.slots[i]) return;
+      d.slots[d.slots.indexOf(me)] = null;
+      d.slots[i] = me;
+      d.ready.delete(me);
+      duoState(d);
+      break;
+    }
+    case "duoReady":
+      if (!d || d.match || d.host === me) return;
+      if (m.r) d.ready.add(me); else d.ready.delete(me);
+      duoState(d);
+      break;
+    case "duoStart": {
+      if (!d || d.host !== me || d.match) return;
+      if (duoNames(d).length < 4) return info("Need 4 players");
+      if (!d.slots.every((n) => n === me || d.ready.has(n))) return info("Everyone must be ready");
+      d.invites.clear();
+      d.match = {
+        slots: d.slots.slice(), alive: new Set(d.slots), score: [0, 0], over: false,
+        pos: new Map(), pose: new Map(), lastHit: new Map(), liveAt: now + 3000, timer: null
+      };
+      duoSend(d, { t: "dBegin", s: d.match.slots });
+      break;
+    }
+    case "duoPos": {
+      if (!d || !d.match || !m.d || typeof m.d !== "object") return;
+      d.match.pos.set(me, m.d);
+      d.match.pose.set(me, m.d);
+      break;
+    }
+    case "duoEvt":
+      duoEvent(me, m);
+      break;
+    case "duoLeave":
+      duoLeave(me);
+      break;
+  }
+}
+
+setInterval(() => {
+  duos.forEach((d) => {
+    const mt = d.match;
+    if (!mt || !mt.pos.size) return;
+    const arr = [];
+    mt.pos.forEach((v, n) => arr.push(Object.assign({}, v, { n })));
+    mt.pos.clear();
+    duoSend(d, { t: "dSnap", p: arr });
+  });
+}, 100);
+
 function startDuel(key, r, queued) {
   const a = players.get(r.host);
   const b = players.get(r.guest);
@@ -839,7 +1090,7 @@ wss.on("connection", (ws) => {
         break;
 
       case "queue": {
-        if (p.inGame) {
+        if (p.inGame || duoOf.has(me)) {
           send(ws, { t: "error", msg: "You are busy" });
           break;
         }
@@ -956,7 +1207,7 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "Player is on Busy Mode" });
           break;
         }
-        if (tp.inGame || tp.room) {
+        if (tp.inGame || tp.room || duoOf.has(target)) {
           send(ws, { t: "error", msg: "Player is busy" });
           break;
         }
@@ -1090,6 +1341,25 @@ wss.on("connection", (ws) => {
         if (it.who.has(r.host) && it.who.has(r.guest)) go();
         break;
       }
+
+      case "duoList":
+      case "duoCreate":
+      case "duoJoin":
+      case "duoInvite":
+      case "duoAnswer":
+      case "duoMove":
+      case "duoReady":
+      case "duoStart":
+      case "duoPos":
+      case "duoEvt":
+      case "duoLeave":
+        duoMessage(ws, me, p, m, now);
+        break;
+
+      case "aura":
+        p.auraOff = !m.on;
+        pushBadges();
+        break;
 
       case "relay": {
         const r = p.room ? rooms.get(p.room) : null;
@@ -1357,6 +1627,7 @@ wss.on("connection", (ws) => {
         tour.started = true;
         list.forEach((n) => {
           removeFromQueue(n);
+          duoLeave(n);
           leave(n);
           const q = players.get(n);
           if (q) q.inGame = true;
@@ -1385,7 +1656,7 @@ wss.on("connection", (ws) => {
       case "ffaJoin": {
         const mp = Number(m.map);
         if (!(mp === 0 || mp === 1)) break;
-        if (tour.match || p.room) {
+        if (tour.match || p.room || duoOf.has(me)) {
           send(ws, { t: "error", msg: "Leave your room first" });
           break;
         }
@@ -1518,6 +1789,7 @@ wss.on("connection", (ws) => {
     const p = players.get(me);
     if (p && p.ws === ws) {
       tourDrop(me);
+      duoLeave(me);
       ffaLeave(me);
       removeFromQueue(me);
       leave(me);
