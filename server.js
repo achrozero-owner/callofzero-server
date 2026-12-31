@@ -66,8 +66,6 @@ const queue = [];
 const gHist = [];
 let lastChatId = 0;
 const ffa = [new Map(), new Map()];
-const t2 = new Map();
-const T2_WIN = 10;
 
 let modSet = new Set(["achrozero"]);
 
@@ -252,9 +250,8 @@ function badgeMsg() {
     const first = leaderboardList(gun)[0];
     if (first) top.add(first.n);
   }
-  const noAura = [];
-  players.forEach((p) => { if (p.auraOff) noAura.push(p.name); });
-  return { t: "badges", top: Array.from(top).sort(), mods: Array.from(modSet).sort(), noAura: noAura.sort() };
+  const off = Array.from(top).filter((n) => players.get(n) && players.get(n).auraOff);
+  return { t: "badges", top: Array.from(top).sort(), mods: Array.from(modSet).sort(), auraOff: off.sort() };
 }
 
 function pushBadges() {
@@ -652,6 +649,256 @@ function tourRelay(me, data) {
   }
 }
 
+const duos = new Map();
+const duoOf = new Map();
+const DUO_ROUNDS = 3;
+
+function duoNames(d) {
+  return d.slots.filter(Boolean);
+}
+
+function duoSend(d, obj, except) {
+  duoNames(d).forEach((n) => { if (n !== except) sendTo(n, obj); });
+}
+
+function duoState(d) {
+  duoSend(d, {
+    t: "duoState", h: d.host, s: d.slots.map((n) => n || ""),
+    r: d.slots.map((n) => !!n && d.ready.has(n)),
+    g: d.slots.map((n) => (n && players.get(n) ? players.get(n).duoGun || 0 : 0))
+  });
+}
+
+function duoStopMatch(d) {
+  if (d.match) clearTimeout(d.match.timer);
+  d.match = null;
+  d.ready.clear();
+}
+
+function duoTeam(d, n) {
+  const i = d.match ? d.match.slots.indexOf(n) : -1;
+  return i < 0 ? -1 : (i < 2 ? 0 : 1);
+}
+
+function duoEnd(d, team) {
+  duoSend(d, { t: "dEnd", w: team });
+  duoStopMatch(d);
+  duoState(d);
+}
+
+function duoCheckWipe(d) {
+  const mt = d.match;
+  if (!mt) return;
+  const here = [0, 1].map((t) => duoNames(d).filter((n) => duoTeam(d, n) === t));
+  if (!here[0].length) return duoEnd(d, 1);
+  if (!here[1].length) return duoEnd(d, 0);
+  if (mt.over) return;
+  const up = [0, 1].map((t) => here[t].some((n) => mt.alive.has(n)));
+  if (up[0] && up[1]) return;
+  mt.over = true;
+  const w = up[0] ? 0 : up[1] ? 1 : -1;
+  if (w >= 0) mt.score[w]++;
+  duoSend(d, { t: "dScore", sa: mt.score[0], sb: mt.score[1], w });
+  if (w >= 0 && mt.score[w] >= DUO_ROUNDS) return duoEnd(d, w);
+  mt.timer = setTimeout(() => {
+    if (d.match !== mt) return;
+    mt.over = false;
+    mt.alive = new Set(duoNames(d));
+    mt.lastHit.clear();
+    mt.liveAt = Date.now() + 3000;
+    duoSend(d, { t: "dRound", sa: mt.score[0], sb: mt.score[1] });
+  }, 2500);
+}
+
+function duoLeave(name) {
+  const h = duoOf.get(name);
+  if (h === undefined) return;
+  duoOf.delete(name);
+  const d = duos.get(h);
+  const p = players.get(name);
+  if (p) p.inGame = false;
+  if (!d) return;
+  if (h === name) {
+    duos.delete(h);
+    duoStopMatch(d);
+    duoNames(d).forEach((n) => {
+      if (n === name) return;
+      duoOf.delete(n);
+      const q = players.get(n);
+      if (q) q.inGame = false;
+      sendTo(n, { t: "duoClosed" });
+    });
+    return;
+  }
+  const i = d.slots.indexOf(name);
+  if (i >= 0) d.slots[i] = null;
+  d.ready.delete(name);
+  if (d.match) {
+    d.match.alive.delete(name);
+    d.match.pos.delete(name);
+    duoSend(d, { t: "dEvt", ev: "left", from: name });
+    duoCheckWipe(d);
+  }
+  if (duos.get(h) === d) duoState(d);
+}
+
+function duoFree(p, name) {
+  return !duoOf.has(name) && !p.inGame && !p.room && !(tour.match && tour.match.entrants.has(name));
+}
+
+function duoJoin(name, p, d) {
+  const i = d.slots.indexOf(null);
+  if (i < 0 || d.match) {
+    send(p.ws, { t: "duoFull" });
+    return;
+  }
+  removeFromQueue(name);
+  d.slots[i] = name;
+  d.invites.delete(name);
+  duoOf.set(name, d.host);
+  p.inGame = true;
+  duoState(d);
+}
+
+function duoEvent(name, data) {
+  const d = duos.get(duoOf.get(name));
+  const mt = d && d.match;
+  if (!mt) return;
+  const now = Date.now();
+  if (data.ev === "hit") {
+    const to = String(data.to || "");
+    const dmg = Number(data.dmg);
+    if (now < mt.liveAt || !mt.alive.has(name) || !mt.alive.has(to) || duoTeam(d, to) === duoTeam(d, name)) return;
+    if (!(dmg > 0 && dmg <= 200)) return;
+    const ps = mt.pose.get(name) || {};
+    mt.lastHit.set(to, { by: name, gun: ps.gn || 0, ml: !!ps.ml, head: !!data.head });
+    sendTo(to, { t: "dEvt", ev: "hit", from: name, dmg });
+  } else if (data.ev === "died") {
+    if (!mt.alive.delete(name)) return;
+    const lh = mt.lastHit.get(name);
+    duoSend(d, { t: "dEvt", ev: "died", from: name, by: lh ? lh.by : "", fx: Number(data.fx) || 0 }, name);
+    if (lh && duoOf.get(lh.by) === d.host) {
+      addSkinKill(lh.by, lh.gun, lh.ml);
+      sendTo(lh.by, { t: "dKill", gun: lh.gun, ml: lh.ml });
+    }
+    duoCheckWipe(d);
+  } else if (data.ev === "shot" || data.ev === "smoke" || data.ev === "pad") {
+    duoSend(d, Object.assign({}, data, { t: "dEvt", from: name }), name);
+  }
+}
+
+function duoMessage(ws, me, p, m, now) {
+  const d = duos.get(duoOf.get(me));
+  const info = (msg) => send(ws, { t: "duoInfo", msg });
+  switch (m.t) {
+    case "duoList":
+      send(ws, {
+        t: "duoList",
+        list: Array.from(duos.values()).slice(0, 50).map((x) => ({ h: x.host, n: duoNames(x).length }))
+      });
+      break;
+    case "duoCreate": {
+      if (!duoFree(p, me)) return info("Leave your current game first");
+      removeFromQueue(me);
+      p.duoGun = Number(m.gun) || 0;
+      const x = { host: me, slots: [me, null, null, null], ready: new Set(), invites: new Set(), match: null };
+      duos.set(me, x);
+      duoOf.set(me, me);
+      p.inGame = true;
+      duoState(x);
+      break;
+    }
+    case "duoJoin": {
+      const x = duos.get(String(m.h || ""));
+      if (!x) return info("Lobby no longer exists");
+      if (!duoFree(p, me)) return info("Leave your current game first");
+      p.duoGun = Number(m.gun) || 0;
+      duoJoin(me, p, x);
+      break;
+    }
+    case "duoInvite": {
+      if (!d || d.host !== me || d.match) return;
+      const target = String(m.to || "");
+      const tp = players.get(target);
+      if (!tp || target === me) return info("Player offline");
+      if (tp.busy) return info("Player is on Busy Mode");
+      if (!duoFree(tp, target)) return info("Player is busy");
+      if (duoNames(d).length >= 4) return info("Lobby is full");
+      if (now - p.lastInvite < INVITE_COOLDOWN) return info("Wait 3 seconds before inviting again");
+      p.lastInvite = now;
+      d.invites.add(target);
+      send(tp.ws, { t: "duoInvited", from: me });
+      info("Invite sent to " + target);
+      break;
+    }
+    case "duoAnswer": {
+      const x = duos.get(String(m.h || ""));
+      if (!x || !x.invites.has(me)) {
+        if (m.ok) info("Lobby no longer exists");
+        return;
+      }
+      if (!m.ok) {
+        x.invites.delete(me);
+        sendTo(x.host, { t: "duoInfo", msg: me + " declined" });
+        return;
+      }
+      if (!duoFree(p, me)) return info("Leave your current game first");
+      p.duoGun = Number(m.gun) || 0;
+      duoJoin(me, p, x);
+      break;
+    }
+    case "duoMove": {
+      const i = Math.floor(Number(m.slot));
+      if (!d || d.match || !(i >= 0 && i < 4) || d.slots[i]) return;
+      d.slots[d.slots.indexOf(me)] = null;
+      d.slots[i] = me;
+      d.ready.delete(me);
+      duoState(d);
+      break;
+    }
+    case "duoReady":
+      if (!d || d.match || d.host === me) return;
+      if (m.r) d.ready.add(me); else d.ready.delete(me);
+      duoState(d);
+      break;
+    case "duoStart": {
+      if (!d || d.host !== me || d.match) return;
+      if (duoNames(d).length < 4) return info("Need 4 players");
+      if (!d.slots.every((n) => n === me || d.ready.has(n))) return info("Everyone must be ready");
+      d.invites.clear();
+      d.match = {
+        slots: d.slots.slice(), alive: new Set(d.slots), score: [0, 0], over: false,
+        pos: new Map(), pose: new Map(), lastHit: new Map(), liveAt: now + 3000, timer: null
+      };
+      duoSend(d, { t: "dBegin", s: d.match.slots });
+      break;
+    }
+    case "duoPos": {
+      if (!d || !d.match || !m.d || typeof m.d !== "object") return;
+      d.match.pos.set(me, m.d);
+      d.match.pose.set(me, m.d);
+      break;
+    }
+    case "duoEvt":
+      duoEvent(me, m);
+      break;
+    case "duoLeave":
+      duoLeave(me);
+      break;
+  }
+}
+
+setInterval(() => {
+  duos.forEach((d) => {
+    const mt = d.match;
+    if (!mt || !mt.pos.size) return;
+    const arr = [];
+    mt.pos.forEach((v, n) => arr.push(Object.assign({}, v, { n })));
+    mt.pos.clear();
+    duoSend(d, { t: "dSnap", p: arr });
+  });
+}, 100);
+
 function startDuel(key, r, queued) {
   const a = players.get(r.host);
   const b = players.get(r.guest);
@@ -680,196 +927,10 @@ function startDuel(key, r, queued) {
   });
 }
 
-function t2Msg(r) {
-  return {
-    t: "t2Room", host: r.host, slots: r.slots.map((n) => n || ""), ready: r.ready,
-    guns: r.slots.map((n) => (n && players.get(n) ? players.get(n).gun2 || 0 : 0))
-  };
-}
-
-function t2Push(r) {
-  const msg = t2Msg(r);
-  r.slots.forEach((n) => { if (n) sendTo(n, msg); });
-}
-
-function t2Join(p, r) {
-  if (r.live >= 0 || p.inGame) {
-    send(p.ws, { t: "t2Msg", msg: "That match already started" });
-    return;
-  }
-  const slot = [0, 2, 1, 3].find((i) => !r.slots[i]);
-  if (slot === undefined) {
-    send(p.ws, { t: "t2Full" });
-    return;
-  }
-  removeFromQueue(p.name);
-  leave(p.name);
-  r.slots[slot] = p.name;
-  r.ready[slot] = false;
-  p.t2 = r.host;
-  t2Push(r);
-}
-
-function t2End(r, win) {
-  if (r.live < 0) return;
-  const room = ffa[r.live];
-  ffa[r.live] = new Map();
-  r.live = -1;
-  r.slots.forEach((n, i) => {
-    r.ready[i] = n === r.host;
-    const p = n ? players.get(n) : null;
-    if (!p) return;
-    if (room.has(n)) {
-      p.ffa = -1;
-      p.active = false;
-      p.inGame = false;
-    }
-    send(p.ws, { t: "t2Over", win });
-  });
-  t2Push(r);
-}
-
-function t2Leave(name) {
-  const p = players.get(name);
-  if (!p || !p.t2) return;
-  const r = t2.get(p.t2);
-  if (r && r.live >= 0 && ffa[r.live].has(name)) ffaLeave(name);
-  p.t2 = null;
-  if (!r) return;
-  const i = r.slots.indexOf(name);
-  if (i >= 0) {
-    r.slots[i] = null;
-    r.ready[i] = false;
-  }
-  if (name !== r.host) {
-    t2Push(r);
-    return;
-  }
-  if (r.live >= 0) t2End(r, -1);
-  t2.delete(r.host);
-  r.slots.forEach((n) => {
-    const q = n ? players.get(n) : null;
-    if (q) {
-      q.t2 = null;
-      send(q.ws, { t: "t2Closed" });
-    }
-  });
-}
-
-function t2Start(p) {
-  const r = t2.get(p.name);
-  if (!r || r.live >= 0) return;
-  if (r.slots.some((n) => !n || !players.has(n))) {
-    send(p.ws, { t: "t2Msg", msg: "All four slots must be filled" });
-    return;
-  }
-  if (r.slots.some((n, i) => n !== r.host && !r.ready[i])) {
-    send(p.ws, { t: "t2Msg", msg: "Everyone must be ready" });
-    return;
-  }
-  let idx = 2;
-  while (ffa[idx] && ffa[idx].size > 0) idx++;
-  const room = new Map();
-  room.duo = r;
-  ffa[idx] = room;
-  r.live = idx;
-  r.score = [0, 0];
-  r.slots.forEach((n) => {
-    const q = players.get(n);
-    removeFromQueue(n);
-    room.set(n, {
-      pos: null, sent: null, kills: 0, dead: false, deadAt: 0, lastHit: null,
-      mv: null, lastHitAt: 0, lastShot: 0, perfect: 0, owner: q
-    });
-    q.ffa = idx;
-    q.inGame = true;
-    send(q.ws, { t: "t2Start", slots: r.slots });
-  });
-}
-
-function t2Handle(p, m) {
-  if (m.gun !== undefined) p.gun2 = Math.min(4, Math.max(0, m.gun | 0));
-  const mine = p.t2 ? t2.get(p.t2) : null;
-  switch (m.t) {
-    case "t2List": {
-      const list = [];
-      t2.forEach((r) => {
-        if (r.live < 0) list.push({ host: r.host, n: r.slots.filter(Boolean).length });
-      });
-      send(p.ws, { t: "t2List", list: list.slice(0, 40) });
-      break;
-    }
-    case "t2Create": {
-      if (p.inGame) break;
-      t2Leave(p.name);
-      removeFromQueue(p.name);
-      leave(p.name);
-      const r = { host: p.name, slots: [p.name, null, null, null], ready: [true, false, false, false], live: -1, score: [0, 0], invited: new Set() };
-      t2.set(p.name, r);
-      p.t2 = p.name;
-      t2Push(r);
-      break;
-    }
-    case "t2Join":
-    case "t2Accept": {
-      const r = t2.get(String(m.host || ""));
-      if (!r) {
-        send(p.ws, { t: "t2Msg", msg: "Lobby no longer exists" });
-        break;
-      }
-      if (m.t === "t2Accept" && !r.invited.delete(p.name)) break;
-      if (p.t2 === r.host) break;
-      t2Leave(p.name);
-      t2Join(p, r);
-      break;
-    }
-    case "t2Decline":
-      if (t2.has(String(m.host || ""))) sendTo(String(m.host), { t: "t2Msg", msg: p.name + " declined your invite" });
-      break;
-    case "t2Invite": {
-      const to = String(m.to || "");
-      const q = players.get(to);
-      if (!mine || mine.host !== p.name) break;
-      let msg = "Invite sent to " + to;
-      if (mine.slots.every(Boolean)) msg = "Lobby is full";
-      else if (!q || to === p.name) msg = "Player offline";
-      else if (q.busy) msg = "Player is on Busy Mode";
-      else if (q.inGame || q.room || q.t2) msg = "Player is busy";
-      else {
-        mine.invited.add(to);
-        send(q.ws, { t: "t2Invited", from: p.name });
-      }
-      send(p.ws, { t: "t2Msg", msg });
-      break;
-    }
-    case "t2Ready": {
-      if (!mine || mine.live >= 0 || mine.host === p.name) break;
-      const i = mine.slots.indexOf(p.name);
-      if (i >= 0) {
-        mine.ready[i] = !mine.ready[i];
-        t2Push(mine);
-      }
-      break;
-    }
-    case "t2Start":
-      t2Start(p);
-      break;
-    case "t2Leave":
-      t2Leave(p.name);
-      break;
-  }
-}
-
 function ffaLeave(name) {
-  for (let m = 0; m < ffa.length; m++) {
-    const room = ffa[m];
-    if (room.delete(name)) {
-      room.forEach((v, n) => sendTo(n, { t: "fOut", n: name }));
-      const r = room.duo;
-      if (r) {
-        const left = [0, 1].map((t) => r.slots.slice(t * 2, t * 2 + 2).some((n) => n && room.has(n)));
-        if (!left[0] || !left[1]) t2End(r, left[0] ? 0 : 1);
-      }
+  for (let m = 0; m < 2; m++) {
+    if (ffa[m].delete(name)) {
+      ffa[m].forEach((v, n) => sendTo(n, { t: "fOut", n: name }));
     }
   }
   const p = players.get(name);
@@ -891,7 +952,7 @@ setInterval(() => {
     mt.duel.pos.clear();
     tourSpectators(mt, { t: "tSnap", p: arr });
   }
-  for (let m = 0; m < ffa.length; m++) {
+  for (let m = 0; m < 2; m++) {
     const room = ffa[m];
     if (room.size < 2) continue;
     const arr = [];
@@ -1025,12 +1086,11 @@ wss.on("connection", (ws) => {
 
       case "status":
         p.inGame = m.mode === "game";
-        if (p.inGame) removeFromQueue(me);
         if (!p.inGame) p.active = false;
         break;
 
       case "queue": {
-        if (p.inGame || p.t2) {
+        if (p.inGame || duoOf.has(me)) {
           send(ws, { t: "error", msg: "You are busy" });
           break;
         }
@@ -1147,7 +1207,7 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "Player is on Busy Mode" });
           break;
         }
-        if (tp.inGame || tp.room || tp.t2 || p.t2) {
+        if (tp.inGame || tp.room || duoOf.has(target)) {
           send(ws, { t: "error", msg: "Player is busy" });
           break;
         }
@@ -1184,7 +1244,6 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "You are busy" });
           break;
         }
-        t2Leave(me);
         removeFromQueue(host);
         removeFromQueue(me);
         r.guest = me;
@@ -1282,6 +1341,25 @@ wss.on("connection", (ws) => {
         if (it.who.has(r.host) && it.who.has(r.guest)) go();
         break;
       }
+
+      case "duoList":
+      case "duoCreate":
+      case "duoJoin":
+      case "duoInvite":
+      case "duoAnswer":
+      case "duoMove":
+      case "duoReady":
+      case "duoStart":
+      case "duoPos":
+      case "duoEvt":
+      case "duoLeave":
+        duoMessage(ws, me, p, m, now);
+        break;
+
+      case "aura":
+        p.auraOff = !m.on;
+        pushBadges();
+        break;
 
       case "relay": {
         const r = p.room ? rooms.get(p.room) : null;
@@ -1548,8 +1626,8 @@ wss.on("connection", (ws) => {
         tour.match = { entrants: new Set(list), duel: null, timer: null };
         tour.started = true;
         list.forEach((n) => {
-          t2Leave(n);
           removeFromQueue(n);
+          duoLeave(n);
           leave(n);
           const q = players.get(n);
           if (q) q.inGame = true;
@@ -1571,23 +1649,6 @@ wss.on("connection", (ws) => {
         tourDrop(me);
         break;
 
-      case "aura":
-        p.auraOff = m.on === false;
-        pushBadges();
-        break;
-
-      case "t2List":
-      case "t2Create":
-      case "t2Join":
-      case "t2Accept":
-      case "t2Decline":
-      case "t2Invite":
-      case "t2Ready":
-      case "t2Start":
-      case "t2Leave":
-        t2Handle(p, m);
-        break;
-
       case "ffaCount":
         send(ws, ffaCountMsg());
         break;
@@ -1595,7 +1656,7 @@ wss.on("connection", (ws) => {
       case "ffaJoin": {
         const mp = Number(m.map);
         if (!(mp === 0 || mp === 1)) break;
-        if (tour.match || p.room || p.t2) {
+        if (tour.match || p.room || duoOf.has(me)) {
           send(ws, { t: "error", msg: "Leave your room first" });
           break;
         }
@@ -1645,7 +1706,6 @@ wss.on("connection", (ws) => {
           const to = String(m.to || "");
           const tv = room.get(to);
           if (!tv || tv.dead || mine.dead || to === me) break;
-          if (room.duo && Math.floor(room.duo.slots.indexOf(me) / 2) === Math.floor(room.duo.slots.indexOf(to) / 2)) break;
           const dmg = Number(m.dmg) || 0;
           if (!guard.hitOk(mine, tv, dmg, now)) break;
           tv.lastHit = { by: me, t: now, head: !!m.head, gun: Number(mine.pos.gn) || 0, ml: !!mine.pos.ml };
@@ -1670,13 +1730,6 @@ wss.on("connection", (ws) => {
             sendTo(lh.by, { t: "fKill", k: kv.kills, pts, gun: lh.gun, ml: lh.ml,
               total: addScore(lh.by, pts, lh.gun) });
             addSkinKill(lh.by, lh.gun, lh.ml);
-            const r = room.duo;
-            if (r) {
-              const team = Math.floor(r.slots.indexOf(lh.by) / 2);
-              r.score[team]++;
-              room.forEach((x, n) => sendTo(n, { t: "t2Score", a: r.score[0], b: r.score[1] }));
-              if (r.score[team] >= T2_WIN) t2End(r, team);
-            }
           }
         } else if (m.ev === "pad" && !mine.dead) {
           room.forEach((x, n) => {
@@ -1736,7 +1789,7 @@ wss.on("connection", (ws) => {
     const p = players.get(me);
     if (p && p.ws === ws) {
       tourDrop(me);
-      t2Leave(me);
+      duoLeave(me);
       ffaLeave(me);
       removeFromQueue(me);
       leave(me);
