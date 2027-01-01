@@ -283,11 +283,15 @@ function refreshModerators() {
     try {
       const obj = JSON.parse(txt.trim());
       const list = Array.isArray(obj.moderators) ? obj.moderators : [];
-      const next = new Set(list.map((n) => String(n).toLowerCase()));
-      const changed = next.size !== modSet.size || Array.from(next).some((n) => !modSet.has(n));
-      modSet = next;
+      const before = Array.from(modSet).sort().join();
+      modSet = new Set(list.map((n) => String(n).toLowerCase()));
       pushBadges();
-      if (changed) broadcastTourVis();
+      if (before !== Array.from(modSet).sort().join()) {
+        players.forEach((p) => {
+          const mod = isModN(p.name);
+          send(p.ws, { t: "modFlag", isMod: mod, show: tour.isPublic || mod });
+        });
+      }
     } catch (e) {}
   });
 }
@@ -484,6 +488,41 @@ function broadcastTourVis() {
   });
 }
 
+// server-authoritative seating: the tournament screen opens only with a slot
+function tourEnter(p) {
+  const name = p.name;
+  const deny = (msg) => send(p.ws, { t: "tourDenied", msg });
+  const mod = isModN(name);
+  const seated = tour.players.includes(name) || tour.mods.includes(name);
+  if (!seated) {
+    if (tour.match) return deny("THE GAME IS STARTED.");
+    if (!(p.ws.ver >= 7)) return deny("Update the game to join the tournament");
+    if (!mod && !tour.isPublic) return deny("Tournament is private");
+    let i = mod ? tour.mods.indexOf(null) : -1;
+    if (i >= 0) {
+      tour.mods[i] = name;
+    } else {
+      i = tour.players.indexOf(null);
+      if (i < 0) return deny("Tournament is full");
+      tour.players[i] = name;
+    }
+    broadcastTour();
+  }
+  send(p.ws, tourPayload());
+  send(p.ws, { t: "tourSeat" });
+}
+
+// moderator testing aim: allowed only when every participant is a moderator
+function aimSession(name, names, v) {
+  if (!isModN(name)) return;
+  const ok = names.length > 0 && names.every((n) => isModN(n));
+  const now = Date.now();
+  if (v.aimOk === ok && now - v.aimAt < 2000) return;
+  v.aimOk = ok;
+  v.aimAt = now;
+  sendTo(name, { t: "aimSession", ok });
+}
+
 function removeFromTour(name) {
   for (let i = 0; i < tour.players.length; i++) {
     if (tour.players[i] === name) tour.players[i] = null;
@@ -668,18 +707,17 @@ function startDuel(key, r, queued) {
   const stamp = r.startAt;
   [[a, b], [b, a]].forEach(([x, y]) => {
     const msg = {
-      t: "start", host: r.host, guest: r.guest, tour: !!r.tour,
+      t: "start", host: r.host, guest: r.guest, tour: !!r.tour, at: r.startAt,
       sync: x.ws.ver === 6 && y.ws.ver >= 6, timed: x.ws.ver >= 7
     };
-    const post = () => send(x.ws, Object.assign({}, msg, { in: Math.max(0, r.startAt - Date.now()) }));
     const delay = wait - lead(x, y);
     if (delay <= 0) {
-      post();
+      send(x.ws, msg);
       return;
     }
     if (x.ws.ver >= 7) send(x.ws, { t: "found", host: r.host, guest: r.guest });
     setTimeout(() => {
-      if (rooms.get(key) === r && r.startAt === stamp && r.guest === msg.guest) post();
+      if (rooms.get(key) === r && r.startAt === stamp && r.guest === msg.guest) send(x.ws, msg);
     }, delay);
   });
 }
@@ -708,7 +746,6 @@ function t2Join(p, r) {
   }
   removeFromQueue(p.name);
   leave(p.name);
-  if (r.slots.includes(p.name)) return;
   r.slots[slot] = p.name;
   r.ready[slot] = false;
   p.t2 = r.host;
@@ -717,6 +754,7 @@ function t2Join(p, r) {
 
 function t2End(r, win) {
   if (r.live < 0) return;
+  clearTimeout(r.goTimer);
   const room = ffa[r.live];
   ffa[r.live] = new Map();
   r.live = -1;
@@ -779,7 +817,9 @@ function t2Start(p) {
   ffa[idx] = room;
   r.live = idx;
   r.score = [0, 0];
-  r.goAt = Date.now() + 3000;
+  r.goAt = 0;
+  r.waiting = new Set();
+  const old = [];
   r.slots.forEach((n) => {
     const q = players.get(n);
     removeFromQueue(n);
@@ -789,23 +829,58 @@ function t2Start(p) {
     });
     q.ffa = idx;
     q.inGame = true;
-    if (q.ws.ver >= 8) {
-      send(q.ws, { t: "t2Start", slots: r.slots, in: 3000 });
+    if (q.t2v >= 2) {
+      r.waiting.add(n);
+      send(q.ws, { t: "t2Start", slots: r.slots });
     } else {
-      const stamp = r.goAt;
-      setTimeout(() => {
-        if (r.live === idx && r.goAt === stamp && ffa[idx] === room && room.has(n)) {
-          send(q.ws, { t: "t2Start", slots: r.slots });
-        }
-      }, 3000);
+      old.push(q);
     }
   });
+  r.old = old;
+  if (r.waiting.size) r.goTimer = setTimeout(() => t2Go(r), 15000);
+  else t2Go(r);
+}
+
+// one shared start time: updated clients play the 3 s intro, older ones are sent in late
+function t2Go(r) {
+  if (r.live < 0 || r.goAt) return;
+  clearTimeout(r.goTimer);
+  r.goAt = Date.now() + 3300;
+  const room = ffa[r.live];
+  room.forEach((v, n) => {
+    const q = players.get(n);
+    if (q && q.t2v >= 2) send(q.ws, { t: "t2Go", at: r.goAt });
+  });
+  const live = r.live;
+  const slots = r.slots.slice();
+  r.old.forEach((q) => setTimeout(() => {
+    if (r.live === live && q.ffa === live) send(q.ws, { t: "t2Start", slots });
+  }, 1500));
 }
 
 function t2Handle(p, m) {
   if (m.gun !== undefined) p.gun2 = Math.min(4, Math.max(0, m.gun | 0));
   const mine = p.t2 ? t2.get(p.t2) : null;
+  if (m.v !== undefined) p.t2v = m.v | 0;
   switch (m.t) {
+    case "t2Move": {
+      if (!mine || mine.live >= 0) break;
+      const to = Number(m.slot);
+      const from = mine.slots.indexOf(p.name);
+      if (from < 0 || !(to >= 0 && to < 4) || !Number.isInteger(to) || mine.slots[to]) break;
+      mine.slots[to] = p.name;
+      mine.slots[from] = null;
+      mine.ready[to] = p.name === mine.host;
+      mine.ready[from] = false;
+      t2Push(mine);
+      break;
+    }
+    case "t2Loaded": {
+      if (!mine || mine.live < 0 || !mine.waiting) break;
+      mine.waiting.delete(p.name);
+      if (!mine.waiting.size) t2Go(mine);
+      break;
+    }
     case "t2List": {
       const list = [];
       t2.forEach((r) => {
@@ -834,10 +909,6 @@ function t2Handle(p, m) {
       }
       if (m.t === "t2Accept" && !r.invited.delete(p.name)) break;
       if (p.t2 === r.host) break;
-      if (r.live >= 0 || r.slots.every(Boolean)) {
-        send(p.ws, r.live >= 0 ? { t: "t2Msg", msg: "That match already started" } : { t: "t2Full" });
-        break;
-      }
       t2Leave(p.name);
       t2Join(p, r);
       break;
@@ -870,18 +941,6 @@ function t2Handle(p, m) {
       }
       break;
     }
-    case "t2Move": {
-      if (!mine || mine.live >= 0) break;
-      const to = Number(m.slot);
-      const from = mine.slots.indexOf(p.name);
-      if (!Number.isInteger(to) || to < 0 || to > 3 || from < 0 || mine.slots[to]) break;
-      mine.slots[from] = null;
-      mine.ready[from] = false;
-      mine.slots[to] = p.name;
-      mine.ready[to] = mine.host === p.name;
-      t2Push(mine);
-      break;
-    }
     case "t2Start":
       t2Start(p);
       break;
@@ -892,6 +951,9 @@ function t2Handle(p, m) {
 }
 
 function ffaLeave(name) {
+  t2.forEach((r) => {
+    if (r.live >= 0 && r.waiting && r.waiting.delete(name) && !r.waiting.size) setImmediate(() => t2Go(r));
+  });
   for (let m = 0; m < ffa.length; m++) {
     const room = ffa[m];
     if (room.delete(name)) {
@@ -978,7 +1040,7 @@ wss.on("connection", (ws) => {
         const pp = players.get(me);
         if (pp) pp.last = Date.now();
       }
-      send(ws, { t: "pong", n: m.n });
+      send(ws, { t: "pong", n: m.n, st: Date.now() });
       return;
     }
 
@@ -1014,12 +1076,6 @@ wss.on("connection", (ws) => {
         }
         const old = players.get(real);
         if (old && old.ws !== ws) {
-          tourDrop(real);
-          t2Leave(real);
-          ffaLeave(real);
-          removeFromQueue(real);
-          leave(real);
-          removeFromTour(real);
           try { old.ws.close(); } catch (e) {}
         }
         const pl = {
@@ -1326,8 +1382,8 @@ wss.on("connection", (ws) => {
         const otherName = r.host === me ? r.guest : r.host;
         const other = otherName ? players.get(otherName) : null;
         if (!guard.relayOk(p, other, m.data, now)) break;
-        if (r.startAt > now + 150 && (m.data.k === "hit" || m.data.k === "shot" || m.data.k === "died")) break;
         p.active = true;
+        aimSession(me, [r.host, r.guest].filter(Boolean), p);
         if (r.tour) tourRelay(me, m.data);
         if (other && m.data.k === "hit") {
           other.duelHit = { by: me, t: now, head: !!m.data.head, gun: p.lastPos ? p.lastPos.gn : 0, ml: !!(p.lastPos && p.lastPos.ml) };
@@ -1535,6 +1591,14 @@ wss.on("connection", (ws) => {
         break;
       }
 
+      case "tourEnter":
+        tourEnter(p);
+        break;
+
+      case "aimGet":
+        if (isModN(me)) send(ws, { t: "aimAuth" });
+        break;
+
       case "tourJoin": {
         const slot = Number(m.slot);
         if (tour.match) {
@@ -1549,19 +1613,9 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "Tournament is private" });
           break;
         }
-        if (!(slot >= 0 && slot < TOUR_SLOTS)) break;
-        let seat = slot;
-        if (tour.players[seat] !== null) {
-          const seated = tour.players.includes(me) || tour.mods.includes(me);
-          seat = seated ? -1 : tour.players.indexOf(null);
-        }
-        if (seat < 0) {
-          send(ws, tourPayload());
-          if (!tour.players.includes(me)) send(ws, { t: "error", msg: "Tournament is full" });
-          break;
-        }
+        if (!(slot >= 0 && slot < TOUR_SLOTS) || tour.players[slot] !== null) break;
         removeFromTour(me);
-        tour.players[seat] = me;
+        tour.players[slot] = me;
         broadcastTour();
         break;
       }
@@ -1575,14 +1629,6 @@ wss.on("connection", (ws) => {
         broadcastTour();
         break;
       }
-
-      case "tourEnter":
-        if (tourVisibleTo(p)) send(ws, tourPayload());
-        break;
-
-      case "modAim":
-        send(ws, { t: "modAim", ok: isModN(me) });
-        break;
 
       case "tourLeave":
         if (tour.match) break;
@@ -1633,6 +1679,7 @@ wss.on("connection", (ws) => {
         break;
 
       case "t2Move":
+      case "t2Loaded":
       case "t2List":
       case "t2Create":
       case "t2Join":
@@ -1678,6 +1725,7 @@ wss.on("connection", (ws) => {
         if (p.ffa < 0 || !m.d) break;
         const v = ffa[p.ffa].get(me);
         if (!v) break;
+        aimSession(me, Array.from(ffa[p.ffa].keys()), v);
         if (v.dead) {
           if (now - v.deadAt < 4000) break;
           v.dead = false;
@@ -1698,11 +1746,11 @@ wss.on("connection", (ws) => {
         const room = ffa[p.ffa];
         const mine = room.get(me);
         if (!mine) break;
-        if (room.duo && Date.now() < room.duo.goAt) break;
         if (m.ev === "hit") {
           const to = String(m.to || "");
           const tv = room.get(to);
           if (!tv || tv.dead || mine.dead || to === me) break;
+          if (room.duo && !(room.duo.goAt && Date.now() >= room.duo.goAt - 150)) break;
           if (room.duo && Math.floor(room.duo.slots.indexOf(me) / 2) === Math.floor(room.duo.slots.indexOf(to) / 2)) break;
           const dmg = Number(m.dmg) || 0;
           if (!guard.hitOk(mine, tv, dmg, now)) break;
