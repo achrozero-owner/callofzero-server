@@ -512,17 +512,6 @@ function tourEnter(p) {
   send(p.ws, { t: "tourSeat" });
 }
 
-// moderator testing aim: allowed only when every participant is a moderator
-function aimSession(name, names, v) {
-  if (!isModN(name)) return;
-  const ok = names.length > 0 && names.every((n) => isModN(n));
-  const now = Date.now();
-  if (v.aimOk === ok && now - v.aimAt < 2000) return;
-  v.aimOk = ok;
-  v.aimAt = now;
-  sendTo(name, { t: "aimSession", ok });
-}
-
 function removeFromTour(name) {
   for (let i = 0; i < tour.players.length; i++) {
     if (tour.players[i] === name) tour.players[i] = null;
@@ -1383,7 +1372,6 @@ wss.on("connection", (ws) => {
         const other = otherName ? players.get(otherName) : null;
         if (!guard.relayOk(p, other, m.data, now)) break;
         p.active = true;
-        aimSession(me, [r.host, r.guest].filter(Boolean), p);
         if (r.tour) tourRelay(me, m.data);
         if (other && m.data.k === "hit") {
           other.duelHit = { by: me, t: now, head: !!m.data.head, gun: p.lastPos ? p.lastPos.gn : 0, ml: !!(p.lastPos && p.lastPos.ml) };
@@ -1595,10 +1583,6 @@ wss.on("connection", (ws) => {
         tourEnter(p);
         break;
 
-      case "aimGet":
-        if (isModN(me)) send(ws, { t: "aimAuth" });
-        break;
-
       case "tourJoin": {
         const slot = Number(m.slot);
         if (tour.match) {
@@ -1725,7 +1709,6 @@ wss.on("connection", (ws) => {
         if (p.ffa < 0 || !m.d) break;
         const v = ffa[p.ffa].get(me);
         if (!v) break;
-        aimSession(me, Array.from(ffa[p.ffa].keys()), v);
         if (v.dead) {
           if (now - v.deadAt < 4000) break;
           v.dead = false;
