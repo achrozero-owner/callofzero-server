@@ -283,8 +283,11 @@ function refreshModerators() {
     try {
       const obj = JSON.parse(txt.trim());
       const list = Array.isArray(obj.moderators) ? obj.moderators : [];
-      modSet = new Set(list.map((n) => String(n).toLowerCase()));
+      const next = new Set(list.map((n) => String(n).toLowerCase()));
+      const changed = next.size !== modSet.size || Array.from(next).some((n) => !modSet.has(n));
+      modSet = next;
       pushBadges();
+      if (changed) broadcastTourVis();
     } catch (e) {}
   });
 }
@@ -668,14 +671,15 @@ function startDuel(key, r, queued) {
       t: "start", host: r.host, guest: r.guest, tour: !!r.tour,
       sync: x.ws.ver === 6 && y.ws.ver >= 6, timed: x.ws.ver >= 7
     };
+    const post = () => send(x.ws, Object.assign({}, msg, { in: Math.max(0, r.startAt - Date.now()) }));
     const delay = wait - lead(x, y);
     if (delay <= 0) {
-      send(x.ws, msg);
+      post();
       return;
     }
     if (x.ws.ver >= 7) send(x.ws, { t: "found", host: r.host, guest: r.guest });
     setTimeout(() => {
-      if (rooms.get(key) === r && r.startAt === stamp && r.guest === msg.guest) send(x.ws, msg);
+      if (rooms.get(key) === r && r.startAt === stamp && r.guest === msg.guest) post();
     }, delay);
   });
 }
@@ -704,6 +708,7 @@ function t2Join(p, r) {
   }
   removeFromQueue(p.name);
   leave(p.name);
+  if (r.slots.includes(p.name)) return;
   r.slots[slot] = p.name;
   r.ready[slot] = false;
   p.t2 = r.host;
@@ -774,6 +779,7 @@ function t2Start(p) {
   ffa[idx] = room;
   r.live = idx;
   r.score = [0, 0];
+  r.goAt = Date.now() + 3000;
   r.slots.forEach((n) => {
     const q = players.get(n);
     removeFromQueue(n);
@@ -783,7 +789,16 @@ function t2Start(p) {
     });
     q.ffa = idx;
     q.inGame = true;
-    send(q.ws, { t: "t2Start", slots: r.slots });
+    if (q.ws.ver >= 8) {
+      send(q.ws, { t: "t2Start", slots: r.slots, in: 3000 });
+    } else {
+      const stamp = r.goAt;
+      setTimeout(() => {
+        if (r.live === idx && r.goAt === stamp && ffa[idx] === room && room.has(n)) {
+          send(q.ws, { t: "t2Start", slots: r.slots });
+        }
+      }, 3000);
+    }
   });
 }
 
@@ -819,6 +834,10 @@ function t2Handle(p, m) {
       }
       if (m.t === "t2Accept" && !r.invited.delete(p.name)) break;
       if (p.t2 === r.host) break;
+      if (r.live >= 0 || r.slots.every(Boolean)) {
+        send(p.ws, r.live >= 0 ? { t: "t2Msg", msg: "That match already started" } : { t: "t2Full" });
+        break;
+      }
       t2Leave(p.name);
       t2Join(p, r);
       break;
@@ -849,6 +868,18 @@ function t2Handle(p, m) {
         mine.ready[i] = !mine.ready[i];
         t2Push(mine);
       }
+      break;
+    }
+    case "t2Move": {
+      if (!mine || mine.live >= 0) break;
+      const to = Number(m.slot);
+      const from = mine.slots.indexOf(p.name);
+      if (!Number.isInteger(to) || to < 0 || to > 3 || from < 0 || mine.slots[to]) break;
+      mine.slots[from] = null;
+      mine.ready[from] = false;
+      mine.slots[to] = p.name;
+      mine.ready[to] = mine.host === p.name;
+      t2Push(mine);
       break;
     }
     case "t2Start":
@@ -983,6 +1014,12 @@ wss.on("connection", (ws) => {
         }
         const old = players.get(real);
         if (old && old.ws !== ws) {
+          tourDrop(real);
+          t2Leave(real);
+          ffaLeave(real);
+          removeFromQueue(real);
+          leave(real);
+          removeFromTour(real);
           try { old.ws.close(); } catch (e) {}
         }
         const pl = {
@@ -1289,6 +1326,7 @@ wss.on("connection", (ws) => {
         const otherName = r.host === me ? r.guest : r.host;
         const other = otherName ? players.get(otherName) : null;
         if (!guard.relayOk(p, other, m.data, now)) break;
+        if (r.startAt > now + 150 && (m.data.k === "hit" || m.data.k === "shot" || m.data.k === "died")) break;
         p.active = true;
         if (r.tour) tourRelay(me, m.data);
         if (other && m.data.k === "hit") {
@@ -1511,9 +1549,19 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "Tournament is private" });
           break;
         }
-        if (!(slot >= 0 && slot < TOUR_SLOTS) || tour.players[slot] !== null) break;
+        if (!(slot >= 0 && slot < TOUR_SLOTS)) break;
+        let seat = slot;
+        if (tour.players[seat] !== null) {
+          const seated = tour.players.includes(me) || tour.mods.includes(me);
+          seat = seated ? -1 : tour.players.indexOf(null);
+        }
+        if (seat < 0) {
+          send(ws, tourPayload());
+          if (!tour.players.includes(me)) send(ws, { t: "error", msg: "Tournament is full" });
+          break;
+        }
         removeFromTour(me);
-        tour.players[slot] = me;
+        tour.players[seat] = me;
         broadcastTour();
         break;
       }
@@ -1527,6 +1575,14 @@ wss.on("connection", (ws) => {
         broadcastTour();
         break;
       }
+
+      case "tourEnter":
+        if (tourVisibleTo(p)) send(ws, tourPayload());
+        break;
+
+      case "modAim":
+        send(ws, { t: "modAim", ok: isModN(me) });
+        break;
 
       case "tourLeave":
         if (tour.match) break;
@@ -1576,6 +1632,7 @@ wss.on("connection", (ws) => {
         pushBadges();
         break;
 
+      case "t2Move":
       case "t2List":
       case "t2Create":
       case "t2Join":
@@ -1641,6 +1698,7 @@ wss.on("connection", (ws) => {
         const room = ffa[p.ffa];
         const mine = room.get(me);
         if (!mine) break;
+        if (room.duo && Date.now() < room.duo.goAt) break;
         if (m.ev === "hit") {
           const to = String(m.to || "");
           const tv = room.get(to);
