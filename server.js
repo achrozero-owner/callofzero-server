@@ -13,21 +13,18 @@ let guard;
 try {
   guard = require("./guard");
 } catch (e) {
-  console.log("guard.js missing, running without it:", e.message);
-  guard = {
-    GUNS: [{ rate: 0.30 }, { rate: 0.90 }, { rate: 0.90 }, { rate: 0.07 }],
-    enforcing: () => false,
-    checkLogin: (m, name, cb) => cb({ ok: true, verified: false, trust: 100 }),
-    banName() {},
-    unbanName() {},
-    penalize() {},
-    moveOk: () => true,
-    hitOk: () => true,
-    relayOk: () => true,
-    sanitizeName: (s) => String(s || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 16)
-  };
+  // never run without the login checks
+  console.log("guard.js failed to load:", e.message);
+  process.exit(1);
 }
-const STRICT = process.env.STRICT_MODS === "1";
+// Moderator powers need the account's Firebase UID listed here. The list stays private on the server.
+const MOD_UIDS = new Set((process.env.MOD_UIDS || "").split(",").map((s) => s.trim()).filter(Boolean));
+// emergency switch: MODS_OFF=1 disables every moderator action
+const MODS_OFF = process.env.MODS_OFF === "1";
+const MAX_SOCKETS_PER_IP = 40;
+const MAX_BAD_LOGINS = 20;
+const BAD_LOGIN_WINDOW_MS = 600000;
+const LOGIN_TIMEOUT_MS = 60000;
 
 const PORT = process.env.PORT || 8080;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
@@ -304,7 +301,53 @@ function isMod(name) {
 
 function isModN(name) {
   const q = players.get(name);
-  return !!q && isMod(name) && (!STRICT || q.verified);
+  return !MODS_OFF && !!q && q.verified && MOD_UIDS.has(q.uid) && isMod(name);
+}
+
+const sockets = new Map();
+const badLogins = new Map();
+
+// the last x-forwarded-for entry is the one added by the host's proxy, so a client cannot fake it
+function ipOf(req) {
+  const fwd = String((req && req.headers["x-forwarded-for"]) || "").split(",").pop().trim();
+  return fwd || (req && req.socket.remoteAddress) || "?";
+}
+
+function badLoginCount(ip) {
+  const b = badLogins.get(ip);
+  return b && Date.now() - b.since < BAD_LOGIN_WINDOW_MS ? b.n : 0;
+}
+
+function addBadLogin(ip) {
+  const n = badLoginCount(ip);
+  badLogins.set(ip, { n: n + 1, since: n ? badLogins.get(ip).since : Date.now() });
+}
+
+setInterval(() => {
+  badLogins.forEach((b, ip) => {
+    if (Date.now() - b.since >= BAD_LOGIN_WINDOW_MS) badLogins.delete(ip);
+  });
+}, BAD_LOGIN_WINDOW_MS);
+
+const modActions = new Map();
+
+// records every moderator action and caps how much damage one stolen account can do
+function modAllowed(p, action, detail, max) {
+  const key = p.uid + ":" + action;
+  const now = Date.now();
+  const recent = (modActions.get(key) || []).filter((t) => now - t < 600000);
+  const ok = recent.length < max;
+  if (ok) recent.push(now);
+  modActions.set(key, recent);
+  const line = new Date(now).toISOString() + " " + (ok ? "" : "BLOCKED ") + action + " by " + p.name
+    + " uid=" + p.uid + " ip=" + p.ip + " " + JSON.stringify(detail);
+  console.log("MOD " + line);
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.appendFileSync(path.join(DATA_DIR, "modlog.txt"), line + "\n");
+  } catch (e) {}
+  if (!ok) send(p.ws, { t: "error", msg: "Too many moderator actions, try again later" });
+  return ok;
 }
 
 const population = require("./population");
@@ -341,7 +384,7 @@ const server = http.createServer((req, res) => {
   res.end("Call Of Zero server OK");
 });
 
-const wss = new WebSocketServer({ server, perMessageDeflate: false });
+const wss = new WebSocketServer({ server, perMessageDeflate: false, maxPayload: 64 * 1024 });
 
 const COMPAT = new Set(["relay", "fEvt", "tEvt", "fSnap", "tSnap"]);
 
@@ -1003,8 +1046,23 @@ setInterval(() => {
   });
 }, 1000);
 
-wss.on("connection", (ws) => {
+wss.on("connection", (ws, req) => {
+  const ip = ipOf(req);
+  // ws raises "error" for oversized or broken frames and then closes the socket itself
+  ws.on("error", () => {});
+  sockets.set(ip, (sockets.get(ip) || 0) + 1);
+  ws.once("close", () => {
+    if (sockets.get(ip) > 1) sockets.set(ip, sockets.get(ip) - 1);
+    else sockets.delete(ip);
+  });
+  if (sockets.get(ip) > MAX_SOCKETS_PER_IP || badLoginCount(ip) >= MAX_BAD_LOGINS) {
+    ws.close();
+    return;
+  }
+  let checking = false;
   let me = null;
+  const loginTimer = setTimeout(() => { if (!me) ws.terminate(); }, LOGIN_TIMEOUT_MS);
+  ws.once("close", () => clearTimeout(loginTimer));
   let tokens = 120;
   let lastT = Date.now();
   if (ws._socket && ws._socket.setNoDelay) ws._socket.setNoDelay(true);
@@ -1034,7 +1092,7 @@ wss.on("connection", (ws) => {
     }
 
     if (m.t === "login") {
-      if (me) return;
+      if (me || checking || badLoginCount(ip) >= MAX_BAD_LOGINS) return;
       const name = guard.sanitizeName(m.name);
       if (name.length < 3) {
         send(ws, { t: "error", msg: "Bad username" });
@@ -1042,7 +1100,10 @@ wss.on("connection", (ws) => {
       }
       ws.v5 = Number(m.cv) >= 5;
       ws.ver = Number(m.cv) || 0;
+      checking = true;
       guard.checkLogin(m, name, (res) => {
+        checking = false;
+        if (res.auth) addBadLogin(ip);
         if (ws.readyState !== 1 || me) return;
         const lower = name.toLowerCase();
         const nb = bans.get(lower);
@@ -1068,7 +1129,7 @@ wss.on("connection", (ws) => {
           try { old.ws.close(); } catch (e) {}
         }
         const pl = {
-          ws, name: real, uid: res.uid || "", verified: !!res.verified, trust: res.trust,
+          ws, ip, name: real, uid: res.uid || "", verified: !!res.verified, trust: res.trust,
           room: null, busy: false, inGame: false, lastInvite: 0, last: Date.now(),
           active: false, ffa: -1, lastChat: 0, lastPos: null, mv: null, lastHitAt: 0, perfect: 0
         };
@@ -1528,6 +1589,7 @@ wss.on("connection", (ws) => {
           send(ws, { t: "error", msg: "Reason required" });
           break;
         }
+        if (!modAllowed(p, "ban", { name: real, reason }, 10)) break;
         bans.set(low, { name: real, reason, by: me, at: now });
         saveBans();
         guard.banName(real, reason);
@@ -1543,6 +1605,7 @@ wss.on("connection", (ws) => {
       case "modUnban": {
         if (!isModN(me)) break;
         const low = String(m.name || "").toLowerCase();
+        if (!modAllowed(p, "unban", { name: low }, 30)) break;
         if (bans.delete(low)) {
           saveBans();
           guard.unbanName(low);
@@ -1557,13 +1620,14 @@ wss.on("connection", (ws) => {
         if (!isModN(me)) break;
         const text = String(m.text || "").trim().slice(0, 160);
         if (text.length === 0) break;
+        if (!modAllowed(p, "announce", { text }, 5)) break;
         players.forEach((q) => send(q.ws, { t: "announce", text, by: me }));
         send(ws, { t: "modOk", msg: "Announcement sent" });
         break;
       }
 
       case "tourToggle": {
-        if (!isModN(me)) break;
+        if (!isModN(me) || !modAllowed(p, "tourToggle", { on: !!m.on }, 20)) break;
         tour.isPublic = !!m.on;
         if (!tour.isPublic && !tour.match) {
           for (let i = 0; i < TOUR_SLOTS; i++) {
@@ -1845,4 +1909,6 @@ setInterval(() => {
 
 server.listen(PORT, () => {
   console.log("Server running on port " + PORT + ", moderators loaded: " + modSet.size);
+  if (!process.env.FIREBASE_API_KEY) console.log("WARNING: FIREBASE_API_KEY is not set, nobody can log in");
+  if (!MOD_UIDS.size) console.log("WARNING: MOD_UIDS is not set, moderator actions are disabled");
 });
