@@ -58,6 +58,11 @@ function enforcing() {
   return !!API_KEY;
 }
 
+// Accounts are "<username>@czero.app", so a verified token also proves the username.
+const MAIL = "@czero.app";
+const NAME_RULE = /^[a-z0-9_]{3,16}$/;
+
+// cb(account) for a valid token, cb(null) for a bad one, cb(undefined) if Google cannot be reached
 function verifyToken(tok, cb) {
   let done = false;
   const fin = (v) => { if (!done) { done = true; cb(v); } };
@@ -73,29 +78,31 @@ function verifyToken(tok, cb) {
     res.on("data", (c) => (b += c));
     res.on("end", () => {
       try {
-        const j = JSON.parse(b);
-        fin(j.users && j.users[0] ? j.users[0].localId : null);
-      } catch (e) { fin(null); }
+        if (res.statusCode >= 500) { fin(undefined); return; }
+        const u = (JSON.parse(b).users || [])[0];
+        const mail = String((u && u.email) || "").toLowerCase();
+        const name = mail.endsWith(MAIL) ? mail.slice(0, -MAIL.length) : "";
+        fin(u && !u.disabled && NAME_RULE.test(name) ? { uid: u.localId, name } : null);
+      } catch (e) { fin(undefined); }
     });
   });
-  req.on("error", () => fin(null));
-  req.setTimeout(5000, () => { req.destroy(); fin(null); });
+  req.on("error", () => fin(undefined));
+  req.setTimeout(5000, () => { req.destroy(); fin(undefined); });
   req.write(data);
   req.end();
 }
 
+// the caller has already proved that this uid owns this username
 function bindName(name, uid) {
   const low = name.toLowerCase();
-  const pu = nameToUid.get(low);
-  const pn = uidToName.get(uid);
-  if (pu && pu !== uid) return false;
-  if (pn && pn !== low) return false;
-  if (!pu) {
-    nameToUid.set(low, uid);
-    uidToName.set(uid, low);
-    save(ID_FILE, nameToUid);
-  }
-  return true;
+  const oldUid = nameToUid.get(low);
+  const oldName = uidToName.get(uid);
+  if (oldUid === uid && oldName === low) return;
+  if (oldUid) uidToName.delete(oldUid);
+  if (oldName) nameToUid.delete(oldName);
+  nameToUid.set(low, uid);
+  uidToName.set(uid, low);
+  save(ID_FILE, nameToUid);
 }
 
 function loadDevMulti() {
@@ -129,13 +136,22 @@ function checkLogin(m, name, cb) {
   const sg = String(m.sg || "").toLowerCase();
   if (SIGS.length && sg && SIGS.indexOf(sg) < 0) flags |= 64;
   const dev = String(m.dev || "");
-  verifyToken(String(m.tok || ""), (uid) => {
-    if (!uid) {
-      cb({ ok: true, verified: false, flags, trust: initTrust(false, flags) });
+  verifyToken(String(m.tok || ""), (account) => {
+    if (account === undefined) {
+      cb({ ok: false, msg: "Login check is unavailable, try again" });
       return;
     }
+    if (!account) {
+      cb({ ok: false, auth: true, msg: "Please log in again" });
+      return;
+    }
+    if (account.name !== name.toLowerCase()) {
+      cb({ ok: false, auth: true, msg: "Account name mismatch" });
+      return;
+    }
+    const uid = account.uid;
     if (uidBans.has(uid)) { cb({ ok: false, banned: true, reason: uidBans.get(uid), msg: "Banned" }); return; }
-    if (!bindName(name, uid)) { cb({ ok: false, msg: "Account name mismatch" }); return; }
+    bindName(name, uid);
     const dr = bindDevice(dev, uid, name);
     if (!dr.ok) {
       cb({ ok: false, limit: true, msg: "Maximum of 2 accounts per device." });
