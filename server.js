@@ -1182,7 +1182,7 @@ wss.on("connection", (ws) => {
 
       case "loadout": {
         const gun = Math.min(4, Math.max(0, m.gun | 0));
-        const melee = m.melee === 1 ? 1 : 0;
+        const melee = m.melee === 1 || m.melee === 2 ? m.melee : 0;
         loadouts.set(me.toLowerCase(), { gun, melee });
         saveLoadouts();
         break;
